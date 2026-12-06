@@ -1,3 +1,4 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
 language: "en-US"
 
 reviews:
@@ -8,24 +9,27 @@ reviews:
   review_status: true
   auto_review:
     enabled: true
-    drafts: false
+    drafts: true
     base_branches:
       - ".*"
 
   path_filters:
     - "!middleware/tests/**"
 
-  instructions: |
-    Python middleware bridging SpoolSense NFC scanner to Klipper/Spoolman/Home Assistant.
-    Runs as a systemd service on the printer host (Raspberry Pi).
+  # The v2 schema has no reviews.instructions; use a repository-wide path instruction.
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Python middleware bridging SpoolSense NFC scanner to Klipper/Spoolman/Home Assistant.
+        Runs as a systemd service on the printer host (Raspberry Pi).
 
-    ## Project-specific rules
+        ## Project-specific rules
 
-    - All functions must have type hints and return type annotations
-    - All tag formats normalize to ScanEvent via the dispatcher
-    - Spoolman integration is optional — code must work with Spoolman disabled
-    - Config templates live in middleware/config.example.*.yaml
-    - Tag format parsers live in their own module (e.g. middleware/openprinttag/, middleware/opentag3d/)
-    - MQTT topics follow the pattern spoolsense/<device_id>/...
-    - No hardcoded credentials or printer-specific settings
-    - PRs must target dev branch, not master
+        - All functions must have type hints and return type annotations
+        - All tag formats normalize to ScanEvent via the dispatcher
+        - Spoolman integration is optional — code must work with Spoolman disabled
+        - Config templates live in middleware/config.example.*.yaml
+        - Tag format parsers live in their own module (e.g. middleware/openprinttag/, middleware/opentag3d/)
+        - MQTT topics follow the pattern spoolsense/<device_id>/...
+        - No hardcoded credentials or printer-specific settings
+        - PRs must target dev branch, not master
