@@ -141,6 +141,11 @@ def _print_config_summary() -> None:
     print(f"  mobile_api       : {'enabled on port ' + str(mobile.get('port', 5001)) if mobile.get('enabled') else 'disabled'}")
     if mobile.get("enabled"):
         print(f"  mobile_action    : {mobile.get('action', 'afc_stage')}")
+    rest_port = _rest_api_port()
+    if rest_port is None:
+        print("  rest_api         : disabled")
+    else:
+        print(f"  rest_api         : enabled on port {rest_port} (no authentication)")
 
 
 def _log_startup() -> None:
@@ -295,24 +300,38 @@ def _start_sync_services(use_ws: bool) -> None:
         app_state.toolhead_status_sync.start()
 
 
-def _start_rest_api() -> None:
-    """Spin up the FastAPI server on a daemon thread for mobile app scanning."""
+def _rest_api_port() -> int | None:
+    """Port the REST API listens on, or None when it stays off.
+
+    mobile.enabled keeps its own port; rest_api.enabled alone starts the
+    same server for read-only companion apps."""
     mobile_cfg = app_state.cfg.get("mobile", {})
-    if not mobile_cfg.get("enabled"):
-        logger.info("REST API: disabled (mobile.enabled = false)")
+    if mobile_cfg.get("enabled"):
+        return mobile_cfg.get("port", 5001)
+    rest_cfg = app_state.cfg.get("rest_api", {})
+    if rest_cfg.get("enabled"):
+        return rest_cfg.get("port", 5001)
+    return None
+
+
+def _start_rest_api() -> None:
+    """Spin up the FastAPI server on a daemon thread for mobile scanning and companion apps."""
+    rest_port = _rest_api_port()
+    if rest_port is None:
+        logger.info("REST API: disabled (mobile.enabled and rest_api.enabled are false)")
         return
 
     import uvicorn
     from rest_api import app as rest_app
-
-    rest_port = mobile_cfg.get("port", 5001)
 
     def _run():
         uvicorn.run(rest_app, host="0.0.0.0", port=rest_port, log_level="warning")
 
     rest_thread = threading.Thread(target=_run, name="rest-api", daemon=True)
     rest_thread.start()
-    logger.info(f"REST API: http://0.0.0.0:{rest_port} (mobile scanning enabled)")
+    mode = ("mobile scanning enabled" if app_state.cfg.get("mobile", {}).get("enabled")
+            else "companion API only, mobile scanning off")
+    logger.info(f"REST API: http://0.0.0.0:{rest_port} ({mode}, no authentication)")
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -366,7 +385,7 @@ def main() -> None:
     load_tracking()
 
     _start_sync_services(use_ws)                                                # AFC, toolchanger, toolhead status
-    _start_rest_api()                                                           # mobile app scanning (if enabled)
+    _start_rest_api()                                                           # mobile scanning and companion API (if enabled)
 
     # Block on the MQTT loop — everything else runs in background threads
     try:

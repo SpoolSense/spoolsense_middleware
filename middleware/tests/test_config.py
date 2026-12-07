@@ -21,10 +21,12 @@ from unittest.mock import patch  # noqa: E402
 import app_state  # noqa: E402
 
 from config import (  # noqa: E402
+    DEFAULTS,
     _apply_scanner_defaults,
     _validate_scanners,
     _validate_happy_hare,
     _validate_mobile,
+    _validate_rest_api,
     _derive_toolheads,
     _migrate_legacy_config,
     has_afc_scanners,
@@ -498,6 +500,82 @@ class TestGateDerivationEndToEnd(unittest.TestCase):
             "mobile: {enabled: true, action: happy_hare_stage}\n"
         )
         self.assertEqual(cfg["toolheads"], ["G0", "G1", "G2"])
+
+
+class TestValidateRestApi(unittest.TestCase):
+    """The optional `rest_api:` section — turns the REST API on for
+    companion apps without mobile scanning."""
+
+    def _rejected(self, section):
+        with self.assertRaises(SystemExit, msg=f"accepted {section!r}"):
+            _validate_rest_api({"rest_api": section})
+
+    def test_absent_section_gets_defaults(self):
+        cfg = {}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"], {"enabled": False, "port": 5001})
+
+    def test_enabled_keeps_default_port(self):
+        cfg = {"rest_api": {"enabled": True}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"], {"enabled": True, "port": 5001})
+
+    def test_non_mapping_section_rejected(self):
+        for bad in (None, "yes", [1]):
+            self._rejected(bad)
+
+    def test_enabled_must_be_boolean(self):
+        for bad in ("yes", 1, None):
+            self._rejected({"enabled": bad})
+
+    def test_bad_ports_rejected(self):
+        for bad in (0, 65536, -1, "5001", True, 2.5, None):
+            self._rejected({"enabled": True, "port": bad})
+
+    def test_good_ports_accepted(self):
+        for port in (1, 8080, 65535):
+            cfg = {"rest_api": {"enabled": True, "port": port}}
+            _validate_rest_api(cfg)
+            self.assertEqual(cfg["rest_api"]["port"], port)
+
+    def test_bad_printer_name_rejected(self):
+        for bad in ("", "   ", 5, "x" * 65):
+            self._rejected({"printer_name": bad})
+
+    def test_bad_printer_id_rejected(self):
+        for bad in ("", 123, "has space", "x" * 65):
+            self._rejected({"printer_id": bad})
+
+    def test_identity_overrides_accepted(self):
+        cfg = {"rest_api": {"printer_id": "voron-24", "printer_name": "Voron 2.4"}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"]["printer_id"], "voron-24")
+        self.assertEqual(cfg["rest_api"]["printer_name"], "Voron 2.4")
+
+    def test_load_config_enables_api_without_mobile(self):
+        import tempfile
+        import config as config_mod
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(
+                "mqtt: {broker: b, port: 1883, username: '', password: ''}\n"
+                "moonraker_url: http://m:7125\n"
+                "scanners: {abc123: {action: afc_stage}}\n"
+                "rest_api: {enabled: true, port: 5002}\n"
+            )
+            path = f.name
+        old = config_mod.CONFIG_PATH
+        config_mod.CONFIG_PATH = path
+        try:
+            cfg = config_mod.load_config()
+        finally:
+            config_mod.CONFIG_PATH = old
+            os.unlink(path)
+        self.assertEqual(cfg["rest_api"], {"enabled": True, "port": 5002})
+        self.assertFalse(cfg["mobile"]["enabled"])
+
+    def test_defaults_dict_is_not_touched(self):
+        _validate_rest_api({})
+        self.assertNotIn("rest_api", DEFAULTS)
 
 
 if __name__ == "__main__":

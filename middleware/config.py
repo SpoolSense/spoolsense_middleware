@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 
 import yaml
@@ -297,6 +298,7 @@ def load_config() -> dict:
     # happy_hare section, and the type/shape guards live in the HH validator
     _validate_happy_hare(config)
     _validate_mobile(config)
+    _validate_rest_api(config)
 
     # Happy Hare: gates become mobile-assignable targets G0..G{n-1}. Runs
     # after validation (num_gates is checked there). Only when no explicit/
@@ -361,6 +363,47 @@ def _validate_mobile(config: dict) -> None:
     mobile_port = mobile["port"]
     if not isinstance(mobile_port, int) or mobile_port < 1 or mobile_port > 65535:
         _config_error("mobile.port must be an integer 1-65535 (got %s)", mobile_port)
+
+
+_PRINTER_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _validate_rest_api(config: dict) -> None:
+    """Set defaults for the optional `rest_api:` section and validate it.
+
+    `rest_api.enabled` starts the REST API for read-only companion apps
+    without turning on mobile scanning; `mobile.enabled` still starts it
+    on its own."""
+    if "rest_api" in config and not isinstance(config["rest_api"], dict):
+        _config_error(
+            "rest_api must be a mapping in config.yaml (got %s). "
+            "Remove the section or format it as `rest_api:\\n  enabled: true`",
+            type(config["rest_api"]).__name__,
+        )
+
+    rest_api = config.setdefault("rest_api", {})
+    rest_api.setdefault("enabled", False)
+    rest_api.setdefault("port", 5001)
+
+    if not isinstance(rest_api["enabled"], bool):
+        _config_error("rest_api.enabled must be true or false (got %r)", rest_api["enabled"])
+
+    port = rest_api["port"]
+    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+        _config_error("rest_api.port must be an integer 1-65535 (got %r)", port)
+
+    name = rest_api.get("printer_name")
+    if name is not None and (not isinstance(name, str) or not name.strip() or len(name) > 64):
+        _config_error(
+            "rest_api.printer_name must be a non-empty string of at most 64 characters (got %r)",
+            name)
+
+    printer_id = rest_api.get("printer_id")
+    if printer_id is not None and (not isinstance(printer_id, str)
+                                   or not _PRINTER_ID_RE.fullmatch(printer_id)):
+        _config_error(
+            "rest_api.printer_id must be 1-64 characters from A-Z a-z 0-9 . _ - (got %r)",
+            printer_id)
 
 
 def _validate_happy_hare(config: dict) -> None:

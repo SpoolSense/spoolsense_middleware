@@ -41,6 +41,16 @@ toolheads: ["T0", "T1", "T2", "T3"]
 
 scanner_topic_prefix: "spoolsense"
 
+# ---- Companion app API (optional) ---------------------------
+# Starts the REST API so companion apps (SpoolSense Chroma) can read this
+# printer's slots from GET /api/printers without enabling mobile scanning.
+# The API has no authentication and listens on every network interface.
+# Only enable it on a network you trust. See docs/rest-api.md.
+# rest_api:
+#   enabled: true
+#   port: 5001
+#   printer_name: "YOUR_PRINTER_NAME"
+
 # ---- Required Klipper macros --------------------------------
 # Add the SpoolSense macro set to your printer.cfg — see
 # middleware/klipper/spoolsense.cfg in this repo. You need:

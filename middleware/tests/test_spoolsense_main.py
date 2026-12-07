@@ -9,6 +9,8 @@ where config drives service creation and are easy to unit-test in isolation.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import threading
@@ -36,6 +38,8 @@ from spoolsense import (  # noqa: E402
     _discover_afc_lanes,
     _setup_websocket,
     _print_config_summary,
+    _rest_api_port,
+    _start_rest_api,
 )
 
 
@@ -316,6 +320,95 @@ class TestPrintConfigSummary(unittest.TestCase):
             _print_config_summary()
         except Exception as exc:
             self.fail(f"_print_config_summary() raised unexpectedly with scanners: {exc}")
+
+
+class TestRestApiPort(unittest.TestCase):
+
+    def setUp(self) -> None:
+        _reset_app_state()
+
+    def _set(self, mobile_enabled: bool, rest_enabled: bool) -> None:
+        app_state.cfg["mobile"] = {"enabled": mobile_enabled, "port": 5001, "action": "afc_stage"}
+        app_state.cfg["rest_api"] = {"enabled": rest_enabled, "port": 6001}
+
+    def test_off_when_sections_missing(self) -> None:
+        self.assertIsNone(_rest_api_port())
+
+    def test_off_when_neither_enabled(self) -> None:
+        self._set(False, False)
+        self.assertIsNone(_rest_api_port())
+
+    def test_mobile_only_uses_mobile_port(self) -> None:
+        self._set(True, False)
+        self.assertEqual(_rest_api_port(), 5001)
+
+    def test_rest_api_only_uses_rest_api_port(self) -> None:
+        self._set(False, True)
+        self.assertEqual(_rest_api_port(), 6001)
+
+    def test_both_enabled_mobile_port_wins(self) -> None:
+        self._set(True, True)
+        self.assertEqual(_rest_api_port(), 5001)
+
+
+class TestStartRestApi(unittest.TestCase):
+
+    def setUp(self) -> None:
+        _reset_app_state()
+
+    def _start(self):
+        """Run _start_rest_api with uvicorn and the thread faked; the thread
+        target runs inline so the uvicorn.run arguments can be checked."""
+        fake_uvicorn = MagicMock()
+        fake_rest = MagicMock()
+        with patch.dict(sys.modules, {"uvicorn": fake_uvicorn, "rest_api": fake_rest}), \
+                patch("spoolsense.threading.Thread") as thread_cls:
+            _start_rest_api()
+            if thread_cls.call_args is not None:
+                thread_cls.call_args.kwargs["target"]()
+        return fake_uvicorn, fake_rest, thread_cls
+
+    def test_not_started_when_both_disabled(self) -> None:
+        app_state.cfg["mobile"] = {"enabled": False, "port": 5001}
+        app_state.cfg["rest_api"] = {"enabled": False, "port": 6001}
+        fake_uvicorn, _, thread_cls = self._start()
+        thread_cls.assert_not_called()
+        fake_uvicorn.run.assert_not_called()
+
+    def test_rest_api_alone_starts_server_on_its_port(self) -> None:
+        app_state.cfg["mobile"] = {"enabled": False, "port": 5001}
+        app_state.cfg["rest_api"] = {"enabled": True, "port": 6001}
+        fake_uvicorn, fake_rest, thread_cls = self._start()
+        self.assertTrue(thread_cls.call_args.kwargs["daemon"])
+        thread_cls.return_value.start.assert_called_once()
+        fake_uvicorn.run.assert_called_once_with(
+            fake_rest.app, host="0.0.0.0", port=6001, log_level="warning")
+
+    def test_mobile_alone_still_starts_server_on_mobile_port(self) -> None:
+        app_state.cfg["mobile"] = {"enabled": True, "port": 5001}
+        fake_uvicorn, fake_rest, _ = self._start()
+        fake_uvicorn.run.assert_called_once_with(
+            fake_rest.app, host="0.0.0.0", port=5001, log_level="warning")
+
+
+class TestConfigSummaryRestApi(unittest.TestCase):
+
+    def setUp(self) -> None:
+        _reset_app_state()
+
+    def _summary(self) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_config_summary()
+        return out.getvalue()
+
+    def test_reports_disabled_by_default(self) -> None:
+        self.assertIn("  rest_api         : disabled", self._summary())
+
+    def test_reports_port_when_enabled(self) -> None:
+        app_state.cfg["rest_api"] = {"enabled": True, "port": 6001}
+        self.assertIn("  rest_api         : enabled on port 6001 (no authentication)",
+                      self._summary())
 
 
 if __name__ == "__main__":
