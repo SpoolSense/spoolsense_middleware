@@ -21,8 +21,10 @@ _COLOR = re.compile(r"[0-9a-fA-F]{6}")
 _PHASE_READY = "ready"
 
 # Accessed under app_state.state_lock. Keep only this installation's last
-# observed layout so an outage does not compact discovered AFC lanes.
-_last_afc_layout: tuple[str, tuple[Slot, ...]] | None = None
+# observed layout per provider so an outage preserves physical positions.
+_last_afc_layout: CachedSlotLayout | None = None
+_last_mmu_layout: CachedSlotLayout | None = None
+_last_tool_layout: CachedSlotLayout | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,14 @@ class Slot:
     observed_at: str | None = None
     color_hex: str | None = None
     material: str | None = None
+
+
+@dataclass(frozen=True)
+class CachedSlotLayout:
+    printer_id: str
+    namespace: str | None
+    observed_at: str
+    slots: tuple[Slot, ...]
 
 
 def _text(value: object) -> str | None:
@@ -102,59 +112,77 @@ def _tool_slots(
     cfg: dict[str, Any],
     tools: list[int],
     live: dict[str, Any] | None,
-    previous: dict[str, Any],
     namespace: str | None,
+    printer_id: str,
     observed_at: str,
 ) -> list[Slot]:
+    global _last_tool_layout
     saved = (live or {}).get("save_variables")
     variables = saved.get("variables") if isinstance(saved, dict) else None
     if not isinstance(variables, dict):
         variables = {}
     active_spool = FETCH_ERROR
-    if live is not None and namespace and len(tools) == 1 and not has_afc_scanners(cfg):
+    use_cached = True
+    mobile = cfg.get("mobile", {})
+    # One configured scanner target is not evidence of one physical tool.
+    # Use the printer-wide ID only when the operator confirms a single T0
+    # and it has no saved assignment.
+    if (
+        live is not None and namespace and tools == [0]
+        and cfg.get("rest_api", {}).get("single_toolhead") is True
+        and not has_afc_scanners(cfg) and not has_toolhead_stage_scanners(cfg)
+        and not cfg.get("happy_hare", {}).get("enabled")
+        and not (mobile.get("enabled") and mobile.get("action") != "toolhead")
+        and "t0_spool_id" not in variables and "active_tool" not in variables
+    ):
         moonraker = cfg["moonraker_url"]
         global_source = get_spoolman_server(moonraker, timeout=_READ_TIMEOUT)
-        if _spoolman_namespace(global_source) == namespace:
+        reported_scope = _spoolman_namespace(global_source)
+        if reported_scope == namespace:
             active_spool = get_active_spool_id(moonraker, timeout=_READ_TIMEOUT)
+        elif reported_scope is not None:
+            use_cached = False
+    with app_state.state_lock:
+        cached = _last_tool_layout
+    previous = (
+        {slot.id: slot for slot in cached.slots}
+        if use_cached and cached is not None
+        and cached.printer_id == printer_id and cached.namespace == namespace
+        else {}
+    )
     slots = []
     kind = "toolhead_stage" if has_toolhead_stage_scanners(cfg) else "toolhead"
     for number in tools:
         name = f"T{number}"
         stored_key = f"t{number}_spool_id"
-        if active_spool is not FETCH_ERROR:
-            raw = active_spool
-        elif stored_key in variables:
-            raw = variables[stored_key]
+        if stored_key in variables or active_spool is not FETCH_ERROR:
+            raw = variables.get(stored_key, active_spool)
+            assigned = _spool_id(raw) if namespace else None
+            reported_at = observed_at
         else:
-            raw = previous.get(name)
-        assigned = _spool_id(raw) if namespace else None
+            # The shared active_spools map can be populated by printer-wide
+            # polling. Reuse only an assignment observed by this endpoint.
+            cached_slot = previous.get(name)
+            assigned = cached_slot.spool_id if cached_slot else None
+            reported_at = cached_slot.observed_at if cached_slot else None
         # A Klipper macro or Moonraker active-spool setting supplies only a
         # logical assignment. Tool pickup and stored variables do not sense
         # whether filament is physically present.
         state = "last_known" if assigned else "unknown" if live is not None else "unavailable"
-        reported_at = observed_at if active_spool is not FETCH_ERROR or stored_key in variables else None
         slots.append(Slot(name, name, number + 1, kind, state, spool_id=assigned, observed_at=reported_at))
+    with app_state.state_lock:
+        if _last_tool_layout is None or observed_at >= _last_tool_layout.observed_at:
+            _last_tool_layout = CachedSlotLayout(printer_id, namespace, observed_at, tuple(slots))
     return slots
 
 
 def _afc_slots(
-    data: dict[str, Any],
+    block: dict[str, Any],
     printer_settings: dict[str, Any],
     first_position: int,
     namespace: str | None,
     observed_at: str,
 ) -> list[Slot] | None:
-    block = _extract_afc_data(data)
-    if not isinstance(block, dict):
-        return None
-    system = block.get("system", {})
-    if not isinstance(system, dict):
-        return None
-    afc_namespace = _spoolman_namespace(system.get("spoolman"))
-    # AFC can use a different catalogue, including none on tag-only rigs.
-    # Require a matching source before interpreting numeric spool assignments.
-    if afc_namespace != namespace:
-        namespace = None
     slots = []
     next_position = first_position
     for unit, lanes in block.items():
@@ -212,31 +240,72 @@ def _gate_value(status: dict[str, Any], key: str, gate: int) -> Any:
     return values[gate] if isinstance(values, list) and gate < len(values) else None
 
 
+def _cached_unavailable_slots(
+    cached: CachedSlotLayout | None, printer_id: str, namespace: str | None,
+) -> list[Slot] | None:
+    if cached is None or cached.printer_id != printer_id:
+        return None
+    scope_matches = namespace is not None and namespace == cached.namespace
+    return [
+        replace(
+            slot, state="last_known" if scope_matches and slot.spool_id else "unavailable",
+            spool_id=slot.spool_id if scope_matches else None,
+            verified_loaded=False, color_hex=None,
+        )
+        for slot in cached.slots
+    ]
+
+
+def _invalidate_changed_scope(
+    cached: CachedSlotLayout | None, printer_id: str, scope: str | None, observed_at: str,
+) -> CachedSlotLayout | None:
+    if (
+        cached is not None and cached.printer_id == printer_id
+        and observed_at >= cached.observed_at and cached.namespace != scope
+    ):
+        return replace(cached, namespace=None, observed_at=observed_at)
+    return cached
+
+
 def _happy_hare_slots(
     cfg: dict[str, Any],
     live: dict[str, Any] | None,
-    previous: dict[str, Any],
     namespace: str | None,
+    printer_id: str,
     first_position: int,
     observed_at: str,
 ) -> list[Slot]:
+    global _last_mmu_layout
     mmu = (live or {}).get("mmu")
+    configured_count = cfg.get("happy_hare", {}).get("num_gates", 0)
     if not isinstance(mmu, dict) or mmu.get("enabled") is not True:
-        mmu = None
-    count = (mmu or {}).get("num_gates", cfg.get("happy_hare", {}).get("num_gates"))
+        with app_state.state_lock:
+            cached = _last_mmu_layout
+        # The websocket active_spools map also contains IDs from external
+        # catalogues. Only reuse IDs from an earlier scoped inventory read.
+        last_known = _cached_unavailable_slots(cached, printer_id, namespace)
+        if last_known is not None:
+            return last_known
+        return [
+            Slot(f"G{gate}", f"G{gate}", first_position + gate, "happy_hare_gate", "unavailable")
+            for gate in range(configured_count)
+        ] if type(configured_count) is int and 1 <= configured_count <= _MAX_SLOTS else []
+
+    reported_url = get_spoolman_server(cfg["moonraker_url"], timeout=_READ_TIMEOUT) if namespace else None
+    scope = namespace if namespace and _spoolman_namespace(reported_url) == namespace else None
+    count = mmu.get("num_gates", configured_count)
     if type(count) is not int or not 1 <= count <= _MAX_SLOTS:
+        with app_state.state_lock:
+            _last_mmu_layout = _invalidate_changed_scope(
+                _last_mmu_layout, printer_id, scope, observed_at,
+            )
         return []
-    active = (mmu or {}).get("active_filament")
+    active = mmu.get("active_filament")
     active_id = _spool_id(active.get("spool_id")) if isinstance(active, dict) else None
     slots = []
     for gate in range(count):
         name = f"G{gate}"
-        if mmu is None:
-            assigned = _spool_id(previous.get(name)) if namespace else None
-            slots.append(Slot(name, name, first_position + gate, "happy_hare_gate",
-                              "last_known" if assigned else "unavailable", spool_id=assigned))
-            continue
-        assigned = _spool_id(_gate_value(mmu, "gate_spool_id", gate)) if namespace else None
+        assigned = _spool_id(_gate_value(mmu, "gate_spool_id", gate)) if scope else None
         selected = mmu.get("gate")
         gate_status = _gate_value(mmu, "gate_status", gate)
         sensors = mmu.get("sensors")
@@ -271,6 +340,9 @@ def _happy_hare_slots(
             color_hex=_color(_gate_value(mmu, "gate_color", gate)) if state in ("loaded", "last_known") else None,
             material=_text(_gate_value(mmu, "gate_material", gate)),
         ))
+    with app_state.state_lock:
+        if _last_mmu_layout is None or observed_at >= _last_mmu_layout.observed_at:
+            _last_mmu_layout = CachedSlotLayout(printer_id, scope, observed_at, tuple(slots))
     return slots
 
 
@@ -288,7 +360,6 @@ def printer_snapshot() -> dict[str, Any]:
     global _last_afc_layout
     with app_state.state_lock:
         cfg = app_state.cfg
-        previous = app_state.active_spools.copy()
         pending = (
             ("afc_stage", (app_state.pending_spool_afc or {}).copy()),
             ("happy_hare_stage" if cfg.get("happy_hare", {}).get("enabled") else "toolhead_stage",
@@ -315,39 +386,42 @@ def printer_snapshot() -> dict[str, Any]:
     webhook = live.get("webhooks") if isinstance(live, dict) else None
     if not isinstance(webhook, dict) or webhook.get("state") != _PHASE_READY:
         live = None
-    slots = _tool_slots(cfg, tools, live, previous, namespace, observed_at)
+    slots = _tool_slots(cfg, tools, live, namespace, printer_id, observed_at)
     if use_afc:
         first = slots[-1].position + 1 if slots else 1
         data = _fetch_afc_status(timeout=_READ_TIMEOUT) if live is not None else None
         configfile = (live or {}).get("configfile")
         settings = configfile.get("settings") if isinstance(configfile, dict) else None
+        afc_data = _extract_afc_data(data) if isinstance(data, dict) else None
+        system = afc_data.get("system", {}) if isinstance(afc_data, dict) else None
+        source = _spoolman_namespace(system.get("spoolman")) if isinstance(system, dict) else None
+        scope = namespace if source == namespace else None
         afc = _afc_slots(
-            data, settings if isinstance(settings, dict) else {},
-            first, namespace, observed_at,
-        ) if isinstance(data, dict) else None
+            afc_data, settings if isinstance(settings, dict) else {},
+            first, scope, observed_at,
+        ) if isinstance(afc_data, dict) else None
         with app_state.state_lock:
             if afc is not None and _valid_layout(afc):
-                _last_afc_layout = (printer_id, tuple(afc))
-            elif _last_afc_layout and _last_afc_layout[0] == printer_id:
-                afc = [
-                    replace(slot, state="last_known" if slot.spool_id else "unavailable",
-                            verified_loaded=False, color_hex=None)
-                    for slot in _last_afc_layout[1]
-                ]
+                if _last_afc_layout is None or observed_at >= _last_afc_layout.observed_at:
+                    _last_afc_layout = CachedSlotLayout(printer_id, scope, observed_at, tuple(afc))
             else:
-                afc = [
-                    Slot(lane, lane, first + index, "afc_lane", "unavailable")
-                    for index, lane in enumerate(configured_lanes)
-                ]
+                # When AFC responds, its report can rule out the cached scope
+                # even if its lane data are malformed.
+                if afc_data is not None:
+                    _last_afc_layout = _invalidate_changed_scope(
+                        _last_afc_layout, printer_id, scope, observed_at,
+                    )
+                fallback_scope = scope if afc_data is not None else namespace
+                afc = _cached_unavailable_slots(_last_afc_layout, printer_id, fallback_scope)
+                if afc is None:
+                    afc = [
+                        Slot(lane, lane, first + index, "afc_lane", "unavailable")
+                        for index, lane in enumerate(configured_lanes)
+                    ]
         slots.extend(afc)
     if use_happy_hare:
         first = slots[-1].position + 1 if slots else 1
-        hh_namespace = namespace
-        if live is not None and namespace is not None:
-            hh_source = get_spoolman_server(moonraker, timeout=_READ_TIMEOUT)
-            if _spoolman_namespace(hh_source) != namespace:
-                hh_namespace = None
-        slots.extend(_happy_hare_slots(cfg, live, previous, hh_namespace, first, observed_at))
+        slots.extend(_happy_hare_slots(cfg, live, namespace, printer_id, first, observed_at))
     if not _valid_layout(slots):
         slots = []
     status = "unavailable" if live is None else "partial"

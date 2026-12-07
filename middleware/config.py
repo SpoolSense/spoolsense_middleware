@@ -372,10 +372,13 @@ def _validate_rest_api(config: dict) -> None:
     enabled = settings.setdefault("enabled", False)
     port = settings.setdefault("port", 5001)
     name = settings.setdefault("printer_name", "Klipper printer")
+    single_toolhead = settings.setdefault("single_toolhead", False)
     if type(enabled) is not bool:
         _config_error("rest_api.enabled must be true or false")
     if type(port) is not int or not 1 <= port <= 65535:
         _config_error("rest_api.port must be an integer 1-65535")
+    if type(single_toolhead) is not bool:
+        _config_error("rest_api.single_toolhead must be true or false")
     if (
         not isinstance(name, str) or not name.strip() or len(name) > 120
         or any(ord(character) < 32 for character in name)

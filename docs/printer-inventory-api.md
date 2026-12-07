@@ -98,8 +98,8 @@ can complete successfully while printer state is unavailable.
   pending scan can coexist with an older loaded spool.
 - During a Moonraker outage, cached or configured layout entries keep their
   positions. A cached association remains `last_known` with
-  `verified_loaded: false`. A missing or invalid layout never asserts
-  verified state.
+  `verified_loaded: false`. Outage assignments reuse IDs observed by this
+  endpoint for the same printer and catalogue.
 
 ## Source limitations
 
@@ -114,7 +114,12 @@ extruder sensor confirms filament presence. The active filament's spool ID
 must match the gate's assignment in the matching Moonraker catalogue.
 Other gate records can report last-known mappings.
 
-On a single toolhead, conventional toolchanger and Bondtech INDX, Moonraker
-active-spool IDs and Klipper saved spool variables establish assignments.
-They do not establish physical filament presence. These assignments remain
+Klipper saved per-tool spool IDs take precedence. A printer with one
+physical toolhead at T0 can opt in to Moonraker's printer-wide active spool
+ID when the saved per-tool value is absent. Set `rest_api.single_toolhead: true`
+on that installation and configure T0 in `toolheads` or dedicate a scanner
+to T0. The setting defaults to false, and the fallback requires the same
+Spoolman catalogue in Moonraker and middleware.
+
+Single-toolhead, conventional toolchanger and Bondtech INDX assignments remain
 `last_known` and cannot automatically identify an inline TD1S capture.
