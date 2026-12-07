@@ -141,6 +141,36 @@ class TestAfcLanes(unittest.TestCase):
         self.assertIsNone(slots["lane4"]["updated_at"])
         self.assertTrue(all(slot["verified_by"] is None for slot in slots.values()))
 
+    def test_slot_listed_in_two_sources_appears_once(self):
+        app_state.lane_load_states["lane1"] = False
+        app_state.lane_statuses["lane1"] = {"status": "Idle"}
+        slots = _printer()["slots"]
+        self.assertEqual([slot["id"] for slot in slots], ["lane1"])
+
+    def test_staged_without_uid_has_null_tag_uid(self):
+        app_state.pending_spool_afc = {"spoolman_id": 42}
+        self.assertEqual(
+            _printer()["staged"],
+            [{"kind": "afc_stage", "spoolman_id": 42, "tag_uid": None}])
+
+    def test_both_pending_slots_are_listed_afc_first(self):
+        app_state.pending_spool_afc = {"spoolman_id": 42, "uid": "AABB"}
+        app_state.pending_spool_toolhead = {"spoolman_id": 7, "uid": "04A1B2"}
+        self.assertEqual(
+            _printer()["staged"],
+            [{"kind": "afc_stage", "spoolman_id": 42, "tag_uid": "aabb"},
+             {"kind": "toolhead_stage", "spoolman_id": 7, "tag_uid": "04a1b2"}])
+
+    def test_staged_spools_never_change_a_slot(self):
+        # Spec: a staged spool never changes any slot's spoolman_id or state
+        app_state.lane_load_states["lane1"] = True
+        app_state.active_spools["lane1"] = 42
+        app_state.pending_spool_afc = {"spoolman_id": 44, "uid": "FF"}
+        printer = _printer()
+        slot = printer["slots"][0]
+        self.assertEqual((slot["state"], slot["spoolman_id"]), ("loaded", 42))
+        self.assertEqual(len(printer["staged"]), 1)
+
 
 class TestStale(unittest.TestCase):
 
@@ -175,6 +205,14 @@ class TestStale(unittest.TestCase):
         self.assertEqual(printer["slots"][0]["state"], "loaded")
         self.assertEqual(printer["sources"]["spoolman"], "unreachable")
         self.assertEqual(app_state.spoolman_client.mock_calls, [])
+
+    def test_sources_missing_keys_report_unknown(self):
+        app_state.service_health = {"moonraker": "connected", "klipper": "ready"}
+        printer = _printer()
+        self.assertEqual(printer["sources"],
+                         {"moonraker": "connected", "klipper": "ready",
+                          "spoolman": "unknown", "mqtt": "unknown"})
+        self.assertFalse(printer["stale"])
 
 
 class TestTools(unittest.TestCase):
@@ -246,6 +284,28 @@ class TestTools(unittest.TestCase):
         app_state.active_spool_tracking = {"T0": app_state.ActiveSpool(uid="04a1b2")}
         self.assertEqual(_slots()["T0"]["tag_uid"], "04a1b2")
 
+    def test_zero_and_negative_spool_ids_report_null(self):
+        # spoolman_id is a positive int or null; 0 and -3 are not positive
+        app_state.cfg["toolheads"] = ["T0", "T1"]
+        app_state.active_spools["T0"] = 0
+        app_state.active_spools["T1"] = -3
+        slots = _slots()
+        self.assertEqual(
+            [(slots[n]["spoolman_id"], slots[n]["state"]) for n in ("T0", "T1")],
+            [(None, "empty"), (None, "empty")])
+
+    def test_updated_at_is_rounded_to_three_decimals(self):
+        app_state.cfg["toolheads"] = ["T0"]
+        app_state.slot_updated_at["T0"] = 1000.12345
+        self.assertEqual(_slots()["T0"]["updated_at"], 1000.123)
+
+    def test_lowercase_tool_name_is_a_tool_lowercase_gate_is_a_lane(self):
+        # tool matches [Tt]<n>, gate only uppercase G<n>
+        app_state.cfg["toolheads"] = ["t0", "g0"]
+        slots = _slots()
+        self.assertEqual((slots["t0"]["kind"], slots["t0"]["index"]), ("tool", 0))
+        self.assertEqual((slots["g0"]["kind"], slots["g0"]["index"]), ("lane", None))
+
 
 class TestGates(unittest.TestCase):
 
@@ -275,6 +335,13 @@ class TestGates(unittest.TestCase):
         self.assertEqual(
             _printer()["staged"],
             [{"kind": "happy_hare_stage", "spoolman_id": 7, "tag_uid": "04a1b2"}])
+
+    def test_gates_only_when_num_gates_is_an_int(self):
+        # G0..G{n-1} requires an int num_gates; missing or a string lists no gates
+        for hh in ({"enabled": True}, {"enabled": True, "num_gates": "4"},
+                   {"enabled": True, "num_gates": 0}):
+            _reset(scanners={"ecb338": {"action": "happy_hare_stage"}}, happy_hare=hh)
+            self.assertEqual(_printer()["slots"], [], hh)
 
 
 class TestOrderAndIdentity(unittest.TestCase):
@@ -319,6 +386,17 @@ class TestOrderAndIdentity(unittest.TestCase):
                                      "printer_id": "voron-24", "printer_name": "Voron 2.4"}
         printer = _printer()
         self.assertEqual((printer["id"], printer["name"]), ("voron-24", "Voron 2.4"))
+
+    def test_printer_id_without_name_falls_back_to_host(self):
+        app_state.cfg["rest_api"] = {"printer_id": "voron-24"}
+        printer = _printer()
+        self.assertEqual((printer["id"], printer["name"]), ("voron-24", "moonraker"))
+
+    def test_printer_name_without_id_keeps_derived_id(self):
+        expected = hashlib.sha256(b"http://moonraker:7125\necb338").hexdigest()[:12]
+        app_state.cfg["rest_api"] = {"printer_name": "Voron 2.4"}
+        printer = _printer()
+        self.assertEqual((printer["id"], printer["name"]), (expected, "Voron 2.4"))
 
     def test_build_reads_without_changing_state_or_calling_out(self):
         app_state.lane_load_states["lane1"] = True

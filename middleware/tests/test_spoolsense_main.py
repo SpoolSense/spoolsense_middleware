@@ -390,6 +390,12 @@ class TestStartRestApi(unittest.TestCase):
         fake_uvicorn.run.assert_called_once_with(
             fake_rest.app, host="0.0.0.0", port=5001, log_level="warning")
 
+    def test_not_started_when_sections_are_missing(self) -> None:
+        # _reset_app_state sets no mobile/rest_api keys at all
+        fake_uvicorn, _, thread_cls = self._start()
+        thread_cls.assert_not_called()
+        fake_uvicorn.run.assert_not_called()
+
 
 class TestConfigSummaryRestApi(unittest.TestCase):
 

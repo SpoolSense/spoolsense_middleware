@@ -552,6 +552,27 @@ class TestValidateRestApi(unittest.TestCase):
         self.assertEqual(cfg["rest_api"]["printer_id"], "voron-24")
         self.assertEqual(cfg["rest_api"]["printer_name"], "Voron 2.4")
 
+    def test_empty_mapping_section_gets_defaults(self):
+        cfg = {"rest_api": {}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"], {"enabled": False, "port": 5001})
+
+    def test_length_boundaries_accepted(self):
+        # 64 chars is the inclusive limit for both fields; 1 is the id minimum
+        cfg = {"rest_api": {"printer_name": "x" * 64, "printer_id": "y" * 64}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"]["printer_name"], "x" * 64)
+        self.assertEqual(cfg["rest_api"]["printer_id"], "y" * 64)
+        cfg = {"rest_api": {"printer_id": "a"}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"]["printer_id"], "a")
+
+    def test_printer_id_charset_accepted(self):
+        # A-Z a-z 0-9 . _ - are all allowed
+        cfg = {"rest_api": {"printer_id": "aB.9_-z"}}
+        _validate_rest_api(cfg)
+        self.assertEqual(cfg["rest_api"]["printer_id"], "aB.9_-z")
+
     def test_load_config_enables_api_without_mobile(self):
         import tempfile
         import config as config_mod
