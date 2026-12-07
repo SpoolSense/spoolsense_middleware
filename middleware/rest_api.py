@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import yaml
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -29,10 +29,27 @@ from activation import _activate_from_scan, _cache_pending_spool
 from moonraker_client import send_gcode
 from mqtt_handler import _record_spool_tracking, _get_scanner_target
 from config import CONFIG_PATH
+from printer_inventory import printer_snapshot
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SpoolSense Middleware", docs_url=None, redoc_url=None)
+
+inventory_app = FastAPI(
+    title="SpoolSense Printer Inventory", docs_url=None, redoc_url=None, openapi_url=None,
+)
+inventory_router = APIRouter()
+
+
+@inventory_router.get("/api/printers")
+def get_printers(response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    return printer_snapshot()
+
+
+app.include_router(inventory_router)
+inventory_app.include_router(inventory_router)
+
 
 # Serve the web config panel at the root
 _STATIC_DIR = Path(__file__).parent / "static"

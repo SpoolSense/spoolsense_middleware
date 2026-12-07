@@ -139,6 +139,21 @@ def get_active_spool_id(moonraker: str, timeout: float = DEFAULT_TIMEOUT):
         return FETCH_ERROR
 
 
+def get_spoolman_server(moonraker: str, timeout: float = DEFAULT_TIMEOUT) -> str | None:
+    """Return the configured Spoolman server without exposing other settings."""
+    if not moonraker:
+        return None
+    try:
+        response = requests.get(f"{moonraker}/server/config", timeout=timeout)
+        response.raise_for_status()
+        config = response.json().get("result", {}).get("config", {})
+        server = config.get("spoolman", {}).get("server")
+        return server if isinstance(server, str) else None
+    except (requests.RequestException, ValueError, AttributeError):
+        logger.debug("Could not verify Moonraker's Spoolman server")
+        return None
+
+
 def set_active_spool_id(moonraker: str, spool_id: int,
                         timeout: float = DEFAULT_TIMEOUT) -> None:
     """
