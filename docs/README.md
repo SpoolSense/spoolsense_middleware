@@ -9,6 +9,7 @@
 | [middleware-setup.md](middleware-setup.md) | Installing and configuring the SpoolSense middleware service |
 | [klipper-setup.md](klipper-setup.md) | Klipper macros, spool ID persistence across reboots |
 | [spoolman-setup.md](spoolman-setup.md) | Spoolman extra fields, NFC tag registration, low spool warnings |
+| [rest-api.md](rest-api.md) | REST API for companion apps — enabling it, `GET /api/printers` schema, security |
 
 ## AFC / BoxTurtle
 

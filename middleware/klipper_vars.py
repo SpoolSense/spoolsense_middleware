@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 
 import app_state
 
@@ -73,6 +74,9 @@ def on_ws_save_variables(variables: dict) -> None:
             changed = current != spool_id
             if changed:
                 app_state.active_spools[t] = spool_id
+            # Marks the binding as read, so an unbound tool reports empty
+            # rather than unknown on /api/printers
+            app_state.slot_updated_at.setdefault(t, time.time())
 
         if changed:
             # Any externally-driven change means the tracked baseline no

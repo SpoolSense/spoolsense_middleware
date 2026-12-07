@@ -294,6 +294,12 @@ class TestCheckTransition(unittest.TestCase):
 
         mock_publish_lock.assert_not_called()
 
+    def test_active_spool_id_exposes_last_polled_spool(self) -> None:
+        sync = self._make_sync(last_spool_id=None)
+        self.assertIsNone(sync.active_spool_id)
+        sync._check_transition(12)
+        self.assertEqual(sync.active_spool_id, 12)
+
 
 if __name__ == "__main__":
     unittest.main()

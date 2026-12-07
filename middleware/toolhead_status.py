@@ -63,6 +63,12 @@ class ToolheadStatusSync:
         self._stop_event = threading.Event()
         self._last_spool_id: int | None = None
 
+    @property
+    def active_spool_id(self) -> int | None:
+        """Moonraker's active spool from the last successful poll (None =
+        no active spool, or nothing fetched yet)."""
+        return self._last_spool_id
+
     def start(self) -> None:
         """Start the background polling thread."""
         # Initial fetch to establish baseline

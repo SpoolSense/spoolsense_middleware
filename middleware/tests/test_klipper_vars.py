@@ -101,6 +101,20 @@ class TestOnWsSaveVariables(unittest.TestCase):
         # T1 was never set and its var is absent — no key gets created
         self.assertNotIn("T1", app_state.active_spools)
 
+    def test_unbound_tool_is_marked_seen_without_creating_a_key(self):
+        # /api/printers reports a read-but-unbound tool as empty, not unknown
+        app_state.slot_updated_at = {}
+        on_ws_save_variables({"t0_spool_id": 7})
+        self.assertNotIn("T1", app_state.active_spools)
+        self.assertIn("T1", app_state.slot_updated_at)
+        self.assertIn("T0", app_state.slot_updated_at)
+
+    def test_seen_stamp_is_not_refreshed_by_resends(self):
+        app_state.slot_updated_at = {"T1": 123.0}
+        on_ws_save_variables({"t0_spool_id": 7})
+        on_ws_save_variables({"t0_spool_id": 7})
+        self.assertEqual(app_state.slot_updated_at["T1"], 123.0)
+
 
 if __name__ == "__main__":
     unittest.main()

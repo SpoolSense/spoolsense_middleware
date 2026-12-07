@@ -1,5 +1,5 @@
 """
-rest_api.py — FastAPI HTTP server for SpoolSense Mobile and Web Config Panel.
+rest_api.py — FastAPI HTTP server for SpoolSense Mobile, companion apps and the Web Config Panel.
 
 Runs alongside MQTT in a background thread. Mobile scans reuse the
 existing detect_and_parse → _activate_from_scan pipeline. Web config
@@ -29,6 +29,7 @@ from activation import _activate_from_scan, _cache_pending_spool
 from moonraker_client import send_gcode
 from mqtt_handler import _record_spool_tracking, _get_scanner_target
 from config import CONFIG_PATH
+from inventory import build_printers
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,13 @@ def get_status() -> dict[str, Any]:
         "pending_spool_toolhead": pending_toolhead,
         "locked_targets": locked,
     }
+
+
+@app.get("/api/printers")
+def get_printers() -> dict[str, Any]:
+    """Read-only printer and slot inventory for companion apps (#130).
+    Served from cached state: no Moonraker, Spoolman or printer call."""
+    return build_printers()
 
 
 def _configured_targets() -> set[str]:

@@ -106,6 +106,7 @@ See the [docs/](docs/) folder for setup guides:
 - [Klipper Setup](docs/klipper-setup.md) — macros, spool persistence, toolhead config
 - [Spoolman Setup](docs/spoolman-setup.md) — extra fields, low spool warnings
 - [AFC Setup](docs/afc-setup.md) — BoxTurtle lane scanning and LED colors
+- [REST API](docs/rest-api.md) — read-only printer and slot API for companion apps
 
 ## Related Repos
 

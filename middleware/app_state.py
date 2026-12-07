@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 
 import paho.mqtt.client as mqtt
@@ -44,17 +45,53 @@ filament_usage_sync: FilamentUsageSync | None = None
 publisher_manager: PublisherManager | None = None
 moonraker_ws: MoonrakerWebsocket | None = None
 
+# When each slot (toolhead, lane or gate) last changed, as wall-clock epoch
+# seconds seen by this process. Feeds `updated_at` on GET /api/printers.
+slot_updated_at: dict[str, float] = {}
+
+
+class _StampedDict(dict):
+    """dict that stamps slot_updated_at whenever a key's value changes, so
+    every writer of active_spools / lane_load_states is covered without
+    being edited. Tracks item assignment, del, pop, setdefault and update."""
+
+    def __setitem__(self, key, value) -> None:
+        changed = key not in self or self[key] != value
+        super().__setitem__(key, value)
+        if changed:
+            slot_updated_at[key] = time.time()
+
+    def __delitem__(self, key) -> None:
+        super().__delitem__(key)
+        slot_updated_at[key] = time.time()
+
+    def pop(self, key, *default):
+        had = key in self
+        value = super().pop(key, *default)
+        if had:
+            slot_updated_at[key] = time.time()
+        return value
+
+    def setdefault(self, key, default=None):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def update(self, *args, **kwargs) -> None:
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
 # Lane state — protected by state_lock for thread-safe access
 # from MQTT callback thread and AFC polling thread
 state_lock: threading.Lock = threading.Lock()
 lane_locks: dict = {}
-active_spools: dict = {}
+active_spools: dict = _StampedDict()
 lane_statuses: dict = {}
 
 # Tracks the physical load state (True/False) per lane from the last AFC poll.
 # Used to detect load transitions (False → True) for pending spool delivery.
 # Protected by state_lock.
-lane_load_states: dict[str, bool] = {}
+lane_load_states: dict[str, bool] = _StampedDict()
 
 # Pending spool data from staged scans, one slot per consumer so a scan
 # meant for AFC can never be consumed by the toolchanger poller (or vice

@@ -768,5 +768,82 @@ class TestSaveConfigDockerRestart(unittest.TestCase):
             os.unlink(tmp)
 
 
+# ---------------------------------------------------------------------------
+# GET /api/printers
+# ---------------------------------------------------------------------------
+
+class TestGetPrinters(unittest.TestCase):
+
+    def setUp(self):
+        _reset_app_state(mobile_enabled=False)
+        app_state.cfg["toolheads"] = []
+        app_state.cfg["rest_api"] = {"enabled": True, "port": 5001}
+        app_state.slot_updated_at = {}
+        app_state.active_spools = app_state._StampedDict()
+        app_state.lane_load_states = app_state._StampedDict()
+        app_state.lane_statuses = {}
+        app_state.active_spool_tracking = {}
+        app_state.indx_active_tool = None
+        app_state.toolhead_status_sync = None
+        app_state.service_health = {"mqtt": "connected", "moonraker": "connected",
+                                    "spoolman": "connected", "klipper": "ready"}
+
+    def test_schema_with_mobile_scanning_off(self):
+        app_state.lane_load_states["lane1"] = True
+        app_state.active_spools["lane1"] = 42
+        resp = client.get("/api/printers")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(set(body), {"generated_at", "printers"})
+        self.assertEqual(len(body["printers"]), 1)
+        printer = body["printers"][0]
+        self.assertEqual(
+            set(printer), {"id", "name", "type", "stale", "sources", "slots", "staged"})
+        self.assertEqual(len(printer["slots"]), 1)
+        slot = printer["slots"][0]
+        self.assertIsInstance(slot.pop("updated_at"), float)
+        self.assertEqual(slot, {
+            "id": "lane1", "kind": "lane", "index": None, "state": "loaded",
+            "spoolman_id": 42, "tag_uid": None, "verified_by": "afc_load_sensor",
+        })
+        self.assertEqual(printer["staged"], [])
+        # The server being up for companion apps does not enable mobile scanning
+        scan = client.post("/api/mobile-scan", json={"uid": "aabb"})
+        self.assertEqual(scan.status_code, 503)
+
+    def test_read_sends_nothing_to_the_printer_or_spoolman(self):
+        app_state.pending_spool_toolhead = {"spoolman_id": 7, "uid": "04A1"}
+        app_state.spoolman_client = MagicMock()
+        with patch("rest_api.send_gcode") as gcode, \
+                patch("requests.get") as http_get, \
+                patch("requests.post") as http_post:
+            resp = client.get("/api/printers")
+        self.assertEqual(resp.status_code, 200)
+        gcode.assert_not_called()
+        http_get.assert_not_called()
+        http_post.assert_not_called()
+        self.assertEqual(app_state.spoolman_client.mock_calls, [])
+        self.assertEqual(app_state.pending_spool_toolhead, {"spoolman_id": 7, "uid": "04A1"})
+        self.assertEqual(app_state.lane_locks, {})
+
+    def test_stale_inventory_is_served_not_errored(self):
+        app_state.lane_load_states["lane1"] = True
+        app_state.active_spools["lane1"] = 42
+        app_state.service_health["moonraker"] = "unreachable"
+        resp = client.get("/api/printers")
+        self.assertEqual(resp.status_code, 200)
+        printer = resp.json()["printers"][0]
+        self.assertTrue(printer["stale"])
+        self.assertEqual(printer["slots"][0]["state"], "assigned")
+
+    def test_status_endpoint_shape_is_unchanged(self):
+        app_state.active_spools["lane1"] = 42
+        body = client.get("/api/status").json()
+        self.assertEqual(set(body), {
+            "active_spools", "active_tool", "pending_spool",
+            "pending_spool_afc", "pending_spool_toolhead", "locked_targets"})
+        self.assertEqual(body["active_spools"], {"lane1": 42})
+
+
 if __name__ == "__main__":
     unittest.main()
