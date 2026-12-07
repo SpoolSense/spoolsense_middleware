@@ -855,6 +855,14 @@ class TestFullConfigRedaction(unittest.TestCase):
         self.assertEqual(cfg["mqtt"], _STORED_MQTT)
         self.assertEqual(out["low_spool_threshold"], 100)
 
+    def test_helper_shallow_copies_other_sections(self) -> None:
+        # Spec: keys other than mqtt pass through as the same objects
+        # (shallow copy), so a deep-copying helper must fail here.
+        scanners = {"ecb338": {"action": "afc_lane", "lane": "lane1"}}
+        cfg = {"mqtt": dict(_STORED_MQTT), "scanners": scanners}
+        out = _redacted_full_config(cfg)
+        self.assertIs(out["scanners"], scanners)
+
     def test_helper_tolerates_non_dict_mqtt(self) -> None:
         for value in (None, "broken"):
             with self.subTest(mqtt=value):
