@@ -296,23 +296,31 @@ def _start_sync_services(use_ws: bool) -> None:
 
 
 def _start_rest_api() -> None:
-    """Spin up the FastAPI server on a daemon thread for mobile app scanning."""
-    mobile_cfg = app_state.cfg.get("mobile", {})
-    if not mobile_cfg.get("enabled"):
-        logger.info("REST API: disabled (mobile.enabled = false)")
+    """Start the existing mobile API or the inventory-only companion API."""
+    mobile = app_state.cfg.get("mobile", {})
+    rest = app_state.cfg.get("rest_api", {})
+    if not mobile.get("enabled") and not rest.get("enabled"):
+        logger.info("REST API: disabled")
         return
 
     import uvicorn
-    from rest_api import app as rest_app
+    from rest_api import app as mobile_app, inventory_app
 
-    rest_port = mobile_cfg.get("port", 5001)
+    if mobile.get("enabled"):
+        rest_app = mobile_app
+        rest_port = mobile.get("port", 5001)
+        mode = "mobile and printer inventory"
+    else:
+        rest_app = inventory_app
+        rest_port = rest.get("port", 5001)
+        mode = "read-only printer inventory"
 
-    def _run():
+    def _run() -> None:
         uvicorn.run(rest_app, host="0.0.0.0", port=rest_port, log_level="warning")
 
     rest_thread = threading.Thread(target=_run, name="rest-api", daemon=True)
     rest_thread.start()
-    logger.info(f"REST API: http://0.0.0.0:{rest_port} (mobile scanning enabled)")
+    logger.info("REST API: http://0.0.0.0:%d (%s)", rest_port, mode)
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -366,7 +374,7 @@ def main() -> None:
     load_tracking()
 
     _start_sync_services(use_ws)                                                # AFC, toolchanger, toolhead status
-    _start_rest_api()                                                           # mobile app scanning (if enabled)
+    _start_rest_api()                                                           # mobile or companion API (if enabled)
 
     # Block on the MQTT loop — everything else runs in background threads
     try:

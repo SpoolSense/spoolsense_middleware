@@ -291,7 +291,7 @@ def _sync_lane_state_single(lane_name: str, data: dict) -> None:
     _publish_lane_actions(lane_name, action, pending, newly_loaded, "WS")
 
 
-def _fetch_afc_status() -> dict | None:
+def _fetch_afc_status(timeout: float = 5.0) -> dict | None:
     """
     Fetches the current AFC status from Moonraker.
 
@@ -304,7 +304,7 @@ def _fetch_afc_status() -> dict | None:
     try:
         response = requests.get(
             f"{moonraker_url}/printer/afc/status",
-            timeout=5,
+            timeout=timeout,
         )
         response.raise_for_status()
         result = response.json()

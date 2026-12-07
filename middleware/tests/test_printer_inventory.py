@@ -1,0 +1,392 @@
+"""Contract tests for the read-only printer inventory endpoint."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import app_state  # noqa: E402
+import moonraker_client  # noqa: E402
+import printer_inventory  # noqa: E402
+from config import _validate_rest_api  # noqa: E402
+from rest_api import app, inventory_app  # noqa: E402
+
+
+@pytest.fixture
+def printer(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    cfg = {
+        "moonraker_url": "http://printer.invalid:7125",
+        "spoolman_url": "https://spoolman.invalid",
+        "scanners": {},
+        "rest_api": {"enabled": True, "printer_name": "Test Klipper"},
+    }
+    monkeypatch.setattr(app_state, "cfg", cfg)
+    monkeypatch.setattr(app_state, "active_spools", {})
+    monkeypatch.setattr(app_state, "pending_spool_afc", None)
+    monkeypatch.setattr(app_state, "pending_spool_toolhead", None)
+    monkeypatch.setattr(printer_inventory, "_last_afc_layout", None)
+    monkeypatch.setattr(printer_inventory, "_last_mmu_layout", None)
+    monkeypatch.setattr(printer_inventory, "_last_tool_layout", None)
+    monkeypatch.setattr(moonraker_client.requests, "post", Mock(side_effect=AssertionError("printer write")))
+    monkeypatch.setattr(moonraker_client.requests, "patch", Mock(side_effect=AssertionError("catalogue write")))
+    return cfg
+
+
+def test_companion_app_exposes_only_get_inventory(printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    query = Mock(return_value={"webhooks": {"state": "ready"}})
+    monkeypatch.setattr(printer_inventory, "query_objects", query)
+    with TestClient(inventory_app) as client:
+        response = client.get("/api/printers")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        payload = response.json()
+        assert payload["schema_version"] == 1
+        assert payload["printer"]["name"] == "Test Klipper"
+        assert payload["printer"]["type"] == "klipper"
+        assert "printer.invalid" not in response.text
+        assert "spoolman.invalid" not in response.text
+        assert client.post("/api/printers").status_code == 405
+        assert client.post("/api/mobile-scan", json={}).status_code == 404
+        assert client.post("/api/save-config", json={}).status_code == 404
+        assert client.get("/api/full-config").status_code == 404
+    with TestClient(app) as client:
+        assert client.get("/api/printers").json()["printer"] == payload["printer"]
+    assert query.call_count == 2
+
+
+def test_independent_rest_settings_and_port_validation() -> None:
+    cfg = {}
+    _validate_rest_api(cfg)
+    assert cfg == {"rest_api": {
+        "enabled": False, "port": 5001, "printer_name": "Klipper printer", "single_toolhead": False,
+    }}
+    cfg = {"rest_api": {
+        "enabled": True, "port": 8120, "printer_name": " My printer ", "single_toolhead": True,
+    }}
+    _validate_rest_api(cfg)
+    assert cfg["rest_api"] == {
+        "enabled": True, "port": 8120, "printer_name": "My printer", "single_toolhead": True,
+    }
+    for settings in (
+        None, {"enabled": "yes"}, {"port": True}, {"port": 0}, {"printer_name": ""},
+        {"single_toolhead": "true"},
+    ):
+        with pytest.raises(SystemExit):
+            _validate_rest_api({"rest_api": settings})
+
+
+def test_afc_load_verification_keeps_physical_order_and_pending_intact(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["scanners"] = {"fixture-reader": {"action": "afc_stage"}}
+    app_state.pending_spool_afc = {"spoolman_id": 17}
+    lanes = {
+        "system": {"spoolman": "https://spoolman.invalid"},
+        "unit_z": {
+            "lane_c": {"lane": 3, "spool_id": 17, "load": False, "prep": True},
+            "lane_a": {"lane": 1, "spool_id": 0, "load": False, "prep": False},
+            "lane_d": {"lane": 4, "load": True, "prep": True, "color": "123456"},
+        },
+        "unit_a": {"lane_e": {"lane": 1, "spool_id": 14, "load": True, "prep": True}},
+    }
+    settings = {
+        "afc_stepper lane_c": {"load": "fixture-pin-c"},
+        "afc_stepper lane_d": {"load": "fixture-pin-d"},
+        "afc_lane lane_e": {"load": "fixture-pin-e"},
+    }
+    online = Mock(return_value={
+        "webhooks": {"state": "ready"},
+        "configfile": {"settings": settings},
+    })
+    monkeypatch.setattr(printer_inventory, "query_objects", online)
+    monkeypatch.setattr(printer_inventory, "_fetch_afc_status", Mock(return_value={"status:": {"AFC": lanes}}))
+
+    result = printer_inventory.printer_snapshot()
+    assert result["status"] == "partial"
+    assert result["staged"] == [{"kind": "afc_stage", "spool_id": 17}]
+    slots = result["slots"]
+    assert [(s["id"], s["position"]) for s in slots] == [
+        ("lane_a", 1), ("lane_c", 3), ("lane_d", 4), ("lane_e", 5),
+    ]
+    assert [(s["state"], s["verified_loaded"]) for s in slots] == [
+        ("empty", False), ("last_known", False), ("loaded", False), ("loaded", True),
+    ]
+    assert slots[2]["color_hex"] == "#123456"
+    assert app_state.pending_spool_afc == {"spoolman_id": 17}
+    assert app_state.active_spools == {}
+
+    lanes["unit_z"]["lane_c"]["load"] = True
+    assert printer_inventory.printer_snapshot()["slots"][1]["verified_loaded"]
+    lanes["unit_z"]["lane_c"]["prep"] = False
+    sensorless = printer_inventory.printer_snapshot()["slots"][1]
+    assert sensorless["state"] == "last_known" and not sensorless["verified_loaded"]
+    lanes["unit_z"]["lane_c"]["prep"] = True
+    prior_settings = settings.pop("afc_stepper lane_c")
+    sensorless = printer_inventory.printer_snapshot()["slots"][1]
+    assert sensorless["state"] == "last_known" and not sensorless["verified_loaded"]
+    settings["afc_stepper lane_c"] = prior_settings
+    lanes["unit_z"]["lane_c"]["spool_id"] = 19
+    assert printer_inventory.printer_snapshot()["slots"][1]["spool_id"] == 19
+
+    lanes["unit_z"]["lane_a"]["lane"] = 0
+    invalid_layout = printer_inventory.printer_snapshot()
+    assert invalid_layout["status"] == "partial"
+    assert [slot["position"] for slot in invalid_layout["slots"]] == [1, 3, 4, 5]
+    assert all(not slot["verified_loaded"] for slot in invalid_layout["slots"])
+
+    online.return_value = None
+    result = printer_inventory.printer_snapshot()
+    assert result["status"] == "unavailable"
+    assert [(s["id"], s["position"]) for s in result["slots"]] == [
+        ("lane_a", 1), ("lane_c", 3), ("lane_d", 4), ("lane_e", 5),
+    ]
+    assert all(not slot["verified_loaded"] for slot in result["slots"])
+    assert result["slots"][1]["spool_id"] == 19
+
+    printer["spoolman_url"] = "https://replacement-catalogue.invalid"
+    changed_catalogue = printer_inventory.printer_snapshot()
+    assert [slot["position"] for slot in changed_catalogue["slots"]] == [1, 3, 4, 5]
+    assert all(slot["spool_id"] is None for slot in changed_catalogue["slots"])
+
+    printer["spoolman_url"] = "https://spoolman.invalid"
+    online.return_value = {
+        "webhooks": {"state": "ready"},
+        "configfile": {"settings": settings},
+    }
+    lanes["system"]["spoolman"] = "https://replacement-catalogue.invalid"
+    assert all(slot["spool_id"] is None for slot in printer_inventory.printer_snapshot()["slots"])
+    online.return_value = None
+    assert all(slot["spool_id"] is None for slot in printer_inventory.printer_snapshot()["slots"])
+
+
+def test_saved_tool_assignments_are_not_physical_verification(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["toolheads"] = ["T10", "T0", "T2"]
+    printer["scanners"] = {"fixture-reader": {"action": "toolhead_stage"}}
+    app_state.pending_spool_toolhead = {"spoolman_id": 19}
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value={
+        "webhooks": {"state": "ready"},
+        "save_variables": {"variables": {"active_tool": 2, "t2_spool_id": 18, "t0_spool_id": 99}},
+    }))
+    result = printer_inventory.printer_snapshot()
+    assert result["staged"] == [{"kind": "toolhead_stage", "spool_id": 19}]
+    assert [(s["id"], s["position"], s["state"], s["spool_id"]) for s in result["slots"]] == [
+        ("T0", 1, "last_known", 99), ("T2", 3, "last_known", 18), ("T10", 11, "unknown", None),
+    ]
+    assert not any(slot["verified_loaded"] for slot in result["slots"])
+
+
+def test_happy_hare_verifies_only_the_fully_loaded_matching_gate(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["happy_hare"] = {"enabled": True, "num_gates": 4}
+    catalogue = Mock(return_value="https://spoolman.invalid")
+    monkeypatch.setattr(printer_inventory, "get_spoolman_server", catalogue)
+    status = {
+        "enabled": True, "num_gates": 4, "gate": 2, "filament_pos": 10,
+        "action": "Idle", "spoolman_support": "pull", "active_filament": {"spool_id": 19},
+        "runout": False, "sensors": {"extruder": True, "toolhead": None},
+        "gate_spool_id": [17, -1, 19, -1], "gate_status": [1, 0, 1, -1],
+    }
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value={
+        "webhooks": {"state": "ready"}, "mmu": status,
+    }))
+    slots = printer_inventory.printer_snapshot()["slots"]
+    assert [s["state"] for s in slots] == ["last_known", "empty", "loaded", "unknown"]
+    assert [s["verified_loaded"] for s in slots] == [False, False, True, False]
+    for change in (
+        {"action": "Selecting"}, {"active_filament": {"spool_id": 18}}, {"filament_pos": 9},
+        {"runout": True}, {"gate_status": [1, 0, 0, -1]},
+        {"sensors": {}}, {"sensors": {"extruder": True, "toolhead": False}},
+    ):
+        monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value={
+            "webhooks": {"state": "ready"}, "mmu": {**status, **change},
+        }))
+        assert not any(s["verified_loaded"] for s in printer_inventory.printer_snapshot()["slots"])
+
+
+def test_separate_afc_catalogue_and_overlarge_layout_fail_closed(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["scanners"] = {"fixture-reader": {"action": "afc_stage"}}
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value={"webhooks": {"state": "ready"}}))
+    data = {"system": {"spoolman": "https://other.invalid"}, "unit": {
+        "lane": {"lane": 1, "load": True, "prep": True, "spool_id": 12},
+    }}
+    monkeypatch.setattr(printer_inventory, "_fetch_afc_status", Mock(return_value=data))
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert not slot["verified_loaded"] and slot["spool_id"] is None
+    data["system"]["spoolman"] = None
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert not slot["verified_loaded"] and slot["spool_id"] is None
+    monkeypatch.setattr(printer_inventory, "_last_afc_layout", None)
+    data["unit"] = {f"lane_{i}": {"lane": i, "load": True, "spool_id": i} for i in range(1, 67)}
+    assert printer_inventory.printer_snapshot()["slots"] == []
+
+
+def test_inventory_uses_read_endpoints_and_preserves_single_tool_assignment(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["scanners"] = {"fixture-reader": {"action": "toolhead", "toolhead": "T0"}}
+    printer["rest_api"]["single_toolhead"] = True
+    printer["spoolman_url"] = "https://fixture:placeholder@spoolman.invalid:443/"
+    calls = []
+    moonraker_spoolman = "https://spoolman.invalid"
+    variables = None
+
+    def read(url: str, *, timeout: float) -> Mock:
+        calls.append((url, timeout))
+        response = Mock()
+        if url.endswith("/printer/objects/query?webhooks&save_variables"):
+            response.json.return_value = {
+                "result": {"status": {
+                    "webhooks": {"state": "ready"}, "save_variables": {"variables": variables},
+                }}
+            }
+        elif url.endswith("/server/config"):
+            response.json.return_value = {"result": {"config": {"spoolman": {"server": moonraker_spoolman}}}}
+        elif url.endswith("/server/spoolman/spool_id"):
+            response.json.return_value = {"result": {"spool_id": 42}}
+        else:
+            pytest.fail("unexpected printer read")
+        return response
+
+    monkeypatch.setattr(moonraker_client.requests, "get", read)
+    with TestClient(inventory_app) as client:
+        response = client.get("/api/printers")
+    [slot] = response.json()["slots"]
+    assert (slot["state"], slot["spool_id"], slot["verified_loaded"]) == ("last_known", 42, False)
+    assert response.json()["spoolman_namespace"] == printer_inventory._spoolman_namespace(
+        "https://spoolman.invalid"
+    )
+    assert len(calls) == 3
+    assert "placeholder" not in response.text
+
+    calls.clear()
+    moonraker_spoolman = "https://different-catalogue.invalid"
+    result = printer_inventory.printer_snapshot()
+    assert result["slots"][0]["spool_id"] is None
+    assert len(calls) == 2
+    assert not any(url.endswith("/server/spoolman/spool_id") for url, _timeout in calls)
+
+    calls.clear()
+    moonraker_spoolman = "https://spoolman.invalid"
+    variables = {"t0_spool_id": 50}
+    result = printer_inventory.printer_snapshot()
+    assert result["slots"][0]["spool_id"] == 50
+    assert len(calls) == 1
+
+    calls.clear()
+    variables = {"t0_spool_id": 0}
+    result = printer_inventory.printer_snapshot()
+    assert result["slots"][0]["spool_id"] is None
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("tool", ["T0", "T2"])
+def test_one_scanner_target_does_not_prove_a_single_physical_tool(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tool: str,
+) -> None:
+    printer["scanners"] = {"fixture-reader": {"action": "toolhead", "toolhead": tool}}
+    printer["toolheads"] = [tool]
+    variables: dict[str, int] = {}
+    read_objects = Mock(return_value={"webhooks": {"state": "ready"}, "save_variables": {"variables": variables}})
+    monkeypatch.setattr(printer_inventory, "query_objects", read_objects)
+    get_catalogue = Mock(return_value="https://spoolman.invalid")
+    get_active = Mock(return_value=7)
+    monkeypatch.setattr(printer_inventory, "get_spoolman_server", get_catalogue)
+    monkeypatch.setattr(printer_inventory, "get_active_spool_id", get_active)
+    app_state.active_spools[tool] = 7
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert slot["spool_id"] is None
+    assert slot["state"] == "unknown"
+
+    variables[f"{tool.lower()}_spool_id"] = 42
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert slot["spool_id"] == 42
+    assert slot["state"] == "last_known"
+
+    read_objects.return_value = None
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert slot["spool_id"] == 42
+    assert slot["state"] == "last_known"
+    get_catalogue.assert_not_called()
+    get_active.assert_not_called()
+
+
+def test_happy_hare_outage_reuses_only_gate_ids_read_from_the_matching_catalogue(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    printer["happy_hare"] = {"enabled": True, "num_gates": 2}
+    reported_catalogue = Mock(return_value="https://other.invalid")
+    read_objects = Mock(return_value=None)
+    monkeypatch.setattr(printer_inventory, "get_spoolman_server", reported_catalogue)
+    monkeypatch.setattr(printer_inventory, "query_objects", read_objects)
+    app_state.active_spools["G1"] = 8  # Unscoped gate ID from the websocket.
+    assert [slot["spool_id"] for slot in printer_inventory.printer_snapshot()["slots"]] == [None, None]
+
+    online = {
+        "webhooks": {"state": "ready"},
+        "mmu": {
+            "enabled": True, "num_gates": 2, "gate": 1,
+            "gate_status": [0, 1], "gate_spool_id": [-1, 17],
+            "active_filament": {"spool_id": 17},
+            "filament_pos": 10, "action": "Idle", "runout": False,
+            "spoolman_support": "pull", "sensors": {"toolhead": True},
+        },
+    }
+    read_objects.return_value = online
+    assert printer_inventory.printer_snapshot()["slots"][1]["spool_id"] is None
+    read_objects.return_value = None
+    assert printer_inventory.printer_snapshot()["slots"][1]["spool_id"] is None
+
+    read_objects.return_value = online
+    reported_catalogue.return_value = printer["spoolman_url"]
+    assert printer_inventory.printer_snapshot()["slots"][1]["verified_loaded"]
+    read_objects.return_value = None
+    cached = printer_inventory.printer_snapshot()["slots"][1]
+    assert (cached["spool_id"], cached["state"], cached["verified_loaded"]) == (17, "last_known", False)
+
+    printer["spoolman_url"] = "https://newly-configured-catalogue.invalid"
+    assert printer_inventory.printer_snapshot()["slots"][1]["spool_id"] is None
+    printer["spoolman_url"] = reported_catalogue.return_value
+    printer["moonraker_url"] = "http://other-printer.invalid:7125"
+    assert printer_inventory.printer_snapshot()["slots"][1]["spool_id"] is None
+
+
+def test_companion_listener_does_not_start_mobile_app(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import spoolsense
+    import uvicorn
+
+    class StartedThread:
+        def __init__(self, *, target: Any, name: str, daemon: bool) -> None:
+            self.target = target
+            assert name == "rest-api" and daemon
+
+        def start(self) -> None:
+            self.target()
+
+    service = Mock()
+    monkeypatch.setattr(spoolsense.threading, "Thread", StartedThread)
+    monkeypatch.setattr(uvicorn, "run", service)
+    printer.update(rest_api={"enabled": False}, mobile={"enabled": False})
+    spoolsense._start_rest_api()
+    service.assert_not_called()
+
+    printer["rest_api"] = {"enabled": True, "port": 4044}
+    spoolsense._start_rest_api()
+    service.assert_called_once_with(inventory_app, host="0.0.0.0", port=4044, log_level="warning")
+
+    service.reset_mock()
+    printer["mobile"] = {"enabled": True, "port": 5001}
+    spoolsense._start_rest_api()
+    service.assert_called_once_with(app, host="0.0.0.0", port=5001, log_level="warning")
