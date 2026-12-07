@@ -297,6 +297,7 @@ def load_config() -> dict:
     # happy_hare section, and the type/shape guards live in the HH validator
     _validate_happy_hare(config)
     _validate_mobile(config)
+    _validate_rest_api(config)
 
     # Happy Hare: gates become mobile-assignable targets G0..G{n-1}. Runs
     # after validation (num_gates is checked there). Only when no explicit/
@@ -361,6 +362,26 @@ def _validate_mobile(config: dict) -> None:
     mobile_port = mobile["port"]
     if not isinstance(mobile_port, int) or mobile_port < 1 or mobile_port > 65535:
         _config_error("mobile.port must be an integer 1-65535 (got %s)", mobile_port)
+
+
+def _validate_rest_api(config: dict) -> None:
+    """Validate the opt-in companion inventory listener."""
+    settings = config.setdefault("rest_api", {})
+    if not isinstance(settings, dict):
+        _config_error("rest_api must be a mapping")
+    enabled = settings.setdefault("enabled", False)
+    port = settings.setdefault("port", 5001)
+    name = settings.setdefault("printer_name", "Klipper printer")
+    if type(enabled) is not bool:
+        _config_error("rest_api.enabled must be true or false")
+    if type(port) is not int or not 1 <= port <= 65535:
+        _config_error("rest_api.port must be an integer 1-65535")
+    if (
+        not isinstance(name, str) or not name.strip() or len(name) > 120
+        or any(ord(character) < 32 for character in name)
+    ):
+        _config_error("rest_api.printer_name must be a name of 1-120 characters")
+    settings["printer_name"] = name.strip()
 
 
 def _validate_happy_hare(config: dict) -> None:

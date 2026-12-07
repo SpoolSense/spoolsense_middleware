@@ -1,0 +1,120 @@
+# Printer inventory API
+
+One middleware installation serves the printer configured in its
+`moonraker_url`. Add every middleware installation separately in a companion
+app when managing several printers.
+
+## Enable LAN inventory reads
+
+Set the following in the middleware configuration and restart middleware.
+
+```yaml
+rest_api:
+  enabled: true
+  port: 5001
+  printer_name: Workshop Klipper
+```
+
+The inventory-only listener binds to `0.0.0.0` without authentication. Limit
+access to the trusted LAN. It serves only `GET /api/printers`. With
+`mobile.enabled: true`, this read endpoint is available on the existing
+`mobile.port` alongside the existing mobile and web configuration API. The
+`rest_api.port` setting controls the inventory-only listener when Mobile is
+disabled. If middleware runs in a container, publish the chosen port on the
+trusted host interface.
+
+Set Spoolman's base URL consistently in middleware, Moonraker or the feeder
+integration, and the companion app. The inventory response identifies the
+configured Spoolman catalogue by a hash without including service URLs or
+credentials.
+
+## GET /api/printers
+
+The endpoint reads Moonraker and returns a versioned snapshot. It does not
+consume pending scans, write to Spoolman, or send printer commands. A request
+can complete successfully while printer state is unavailable.
+
+```json
+{
+  "schema_version": 1,
+  "printer": {
+    "id": "klipper:0123456789abcdef",
+    "name": "Workshop Klipper",
+    "type": "klipper"
+  },
+  "status": "ready",
+  "observed_at": "2026-01-01T12:00:00+00:00",
+  "spoolman_namespace": "spoolman:0123456789abcdef",
+  "slots": [
+    {
+      "id": "lane1",
+      "name": "lane1",
+      "position": 1,
+      "kind": "afc_lane",
+      "state": "loaded",
+      "verified_loaded": true,
+      "spool_id": 42,
+      "observed_at": "2026-01-01T12:00:00+00:00",
+      "color_hex": "#2753A5",
+      "material": "PLA"
+    },
+    {
+      "id": "lane3",
+      "name": "lane3",
+      "position": 3,
+      "kind": "afc_lane",
+      "state": "empty",
+      "verified_loaded": false,
+      "spool_id": null,
+      "observed_at": "2026-01-01T12:00:00+00:00",
+      "color_hex": null,
+      "material": null
+    }
+  ],
+  "staged": [
+    { "kind": "afc_stage", "spool_id": 51 }
+  ]
+}
+```
+
+- `printer.id` is derived from the installation's configured Moonraker URL.
+  It stays the same across middleware restarts with that configuration.
+- `status` is `ready` when all returned positions have known occupancy,
+  `partial` when some positions are unverified or discovery is incomplete,
+  or `unavailable` when Klipper does not report ready.
+- Slot IDs identify physical tools, AFC lanes and Happy Hare gates. Positions
+  are one-based. Tool and gate numbers contribute their native index plus one.
+  AFC units follow provider order, and lane indexes preserve gaps within each
+  unit. Older AFC reports without lane indexes supply configured lane order.
+  On mixed configurations, tool positions precede AFC lanes and gates.
+- `state` is `loaded`, `empty`, `unknown`, `last_known` or `unavailable`.
+  `loaded` describes filament presence. `verified_loaded` also requires a
+  Spoolman assignment tied to that live report. Resolve the ID in the matching
+  catalogue before using it to identify a filament measurement.
+- `observed_at` uses the middleware clock in UTC. A slot timestamp may be
+  `null` when only in-memory tracking is available. `color_hex` and
+  `material` are optional provider metadata. They do not contain optical TD.
+- `staged` holds unassigned candidates separately from physical slots. A
+  pending scan can coexist with an older loaded spool.
+- During a Moonraker outage, cached or configured layout entries keep their
+  positions. A cached association remains `last_known` with
+  `verified_loaded: false`. A missing or invalid layout never asserts
+  verified state.
+
+## Source limitations
+
+AFC verifies loads when the live prep and load states indicate presence,
+Klipper has a load switch configured for that lane, and the report has a
+positive `spool_id` from the matching catalogue. AFC can report load as true
+without a load switch, so a load flag alone cannot verify physical presence.
+Happy Hare only verifies
+the selected gate while its state reports a fully loaded filament, the feeder
+is idle, the gate is available without a runout, and an active toolhead or
+extruder sensor confirms filament presence. The active filament's spool ID
+must match the gate's assignment in the matching Moonraker catalogue.
+Other gate records can report last-known mappings.
+
+On a single toolhead, conventional toolchanger and Bondtech INDX, Moonraker
+active-spool IDs and Klipper saved spool variables establish assignments.
+They do not establish physical filament presence. These assignments remain
+`last_known` and cannot automatically identify an inline TD1S capture.
