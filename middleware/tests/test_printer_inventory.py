@@ -476,6 +476,35 @@ def test_unreadable_printer_id_file_is_replaced(
     assert json.loads(Path(app_state.PRINTER_ID_FILE).read_text()) == {"printer_id": printer_id}
 
 
+def test_unreadable_printer_id_file_is_kept_and_warns(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Spec: an existing file that cannot be read keeps its content and warns;
+    # only a missing file creates and saves a new ID.
+    saved = str(uuid.uuid4())
+    Path(app_state.PRINTER_ID_FILE).write_text(json.dumps({"printer_id": saved}))
+    real_open = open
+
+    def refuse(file, *args, **kwargs):
+        if str(file) == app_state.PRINTER_ID_FILE:
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse)
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value=None))
+    with caplog.at_level(logging.WARNING, logger="printer_inventory"):
+        printer_id = printer_inventory.printer_snapshot()["printer"]["id"]
+    assert str(uuid.UUID(printer_id)) == printer_id
+    assert printer_id != saved
+    assert json.loads(real_open(app_state.PRINTER_ID_FILE).read()) == {"printer_id": saved}
+    warnings = [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == "printer_inventory"
+    ]
+    assert len(warnings) == 1
+    assert "cannot read" in warnings[0].getMessage()
+
+
 def test_unwritable_state_directory_still_serves_a_stable_id(
     printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

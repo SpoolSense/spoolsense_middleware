@@ -124,7 +124,18 @@ def _installation_id() -> str:
                 stored = json.load(f).get("printer_id")
             if isinstance(stored, str):
                 printer_id = str(uuid.UUID(stored))
-        except (OSError, ValueError, AttributeError):
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            # An existing file that cannot be read must survive: overwriting
+            # it with a new ID would break the stability this file provides.
+            logger.warning(
+                "printer inventory: cannot read %s (%s); using a temporary ID without overwriting the file",
+                path, exc,
+            )
+            _printer_id_memo = (path, str(uuid.uuid4()))
+            return _printer_id_memo[1]
+        except (ValueError, AttributeError):
             pass
         if printer_id is None:
             printer_id = str(uuid.uuid4())
