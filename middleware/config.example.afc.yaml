@@ -22,6 +22,9 @@ mqtt:
 # If omitted, SpoolSense runs in tag-only mode:
 # scans still activate lanes and publish color/lock state,
 # but Spoolman lookup, spool creation, and weight sync are disabled.
+# HTTPS and a basic-auth login are supported: "https://user:password@YOUR_SPOOLMAN_HOST"
+# (percent-encode special characters in the login, e.g. @ as %40). Moonraker's own
+# [spoolman] section must be able to reach Spoolman too.
 spoolman_url: "http://YOUR_SPOOLMAN_IP:7912"
 
 # ---- Moonraker URL ------------------------------------------

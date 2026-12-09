@@ -28,7 +28,7 @@ from adapters.dispatcher import detect_and_parse
 from activation import _activate_from_scan, _cache_pending_spool
 from moonraker_client import send_gcode
 from mqtt_handler import _record_spool_tracking, _get_scanner_target
-from config import CONFIG_PATH
+from config import CONFIG_PATH, merge_url_login, url_without_login
 from printer_inventory import printer_snapshot
 
 logger = logging.getLogger(__name__)
@@ -119,7 +119,7 @@ def get_config() -> dict[str, Any]:
             "toolheads": toolheads,
         },
         "scanners": scanners_view,
-        "spoolman_url": app_state.cfg.get("spoolman_url", ""),
+        "spoolman_url": url_without_login(app_state.cfg.get("spoolman_url", "")),
     }
 
 
@@ -611,10 +611,12 @@ _MQTT_CREDENTIAL_KEYS = ("username", "password")
 
 
 def _redacted_full_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of cfg with the MQTT login replaced by mqtt.has_password.
+    """Return a copy of cfg with logins replaced by has_* flags.
 
-    The top level and the mqtt section are new dicts, so the caller's config
-    (app_state.cfg, which feeds the live MQTT client) is never changed.
+    The MQTT login becomes mqtt.has_password, the Spoolman login becomes
+    spoolman_has_auth, and both URLs lose any user:pass@ part. The top level
+    and the mqtt section are new dicts, so the caller's config (app_state.cfg,
+    which feeds the live clients) is never changed.
     """
     mqtt = cfg.get("mqtt")
     if not isinstance(mqtt, dict):
@@ -623,12 +625,16 @@ def _redacted_full_config(cfg: dict[str, Any]) -> dict[str, Any]:
     safe_mqtt["has_password"] = bool(mqtt.get("password"))
     redacted = dict(cfg)
     redacted["mqtt"] = safe_mqtt
+    redacted["spoolman_has_auth"] = bool(redacted.pop("_spoolman_auth", None))
+    for key in ("spoolman_url", "moonraker_url"):
+        if key in redacted:
+            redacted[key] = url_without_login(redacted[key])
     return redacted
 
 
 @app.get("/api/full-config")
 def get_full_config() -> dict[str, Any]:
-    """Return the middleware config for the web panel, minus the MQTT login."""
+    """Return the middleware config for the web panel, minus the MQTT and URL logins."""
     from spoolsense import __version__
     cfg = _redacted_full_config(app_state.cfg)
     cfg["_version"] = __version__
@@ -653,9 +659,18 @@ def save_config(req: SaveConfigRequest) -> dict[str, Any]:
         with open(CONFIG_PATH) as f:
             existing = yaml.safe_load(f) or {}
 
+        # A login-free URL keeps the stored login only for the same scheme, host and port
+        merged_urls: dict[str, str] = {}
+        for key, submitted in (("moonraker_url", req.moonraker_url),
+                               ("spoolman_url", req.spoolman_url)):
+            try:
+                merged_urls[key] = merge_url_login(submitted, existing.get(key))
+            except ValueError as e:
+                return {"success": False, "message": f"{key} {e}"}
+
         # Update only the fields the web panel controls
-        existing["moonraker_url"] = req.moonraker_url
-        existing["spoolman_url"] = req.spoolman_url
+        existing["moonraker_url"] = merged_urls["moonraker_url"]
+        existing["spoolman_url"] = merged_urls["spoolman_url"]
         existing["mqtt"] = {**existing.get("mqtt", {}), **req.mqtt}
         existing["low_spool_threshold"] = req.low_spool_threshold
         existing["scanner_topic_prefix"] = req.scanner_topic_prefix
