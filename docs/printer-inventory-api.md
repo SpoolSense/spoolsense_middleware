@@ -34,6 +34,13 @@ The endpoint reads Moonraker and returns a versioned snapshot. It does not
 consume pending scans, write to Spoolman, or send printer commands. A request
 can complete successfully while printer state is unavailable.
 
+Snapshots are shared between requests for up to 2 seconds, so polling faster
+than that returns the same `observed_at`, and a new pending scan can take that
+long to appear in `staged`. Each refresh spends at most about 3 seconds on
+Moonraker reads; a read that does not fit is treated like a failed read.
+Failed inventory reads are logged at debug level. `Cache-Control: no-store`
+still tells HTTP clients not to keep their own copy.
+
 ```json
 {
   "schema_version": 1,

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -38,7 +41,42 @@ def printer(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(printer_inventory, "_last_tool_layout", None)
     monkeypatch.setattr(moonraker_client.requests, "post", Mock(side_effect=AssertionError("printer write")))
     monkeypatch.setattr(moonraker_client.requests, "patch", Mock(side_effect=AssertionError("catalogue write")))
+    # Contract tests read fresh state on every call; cache tests opt back in.
+    monkeypatch.setattr(printer_inventory, "_snapshot_cache", None)
+    monkeypatch.setattr(printer_inventory, "_SNAPSHOT_TTL", 0.0)
     return cfg
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _scripted_reads(
+    monkeypatch: pytest.MonkeyPatch, clock: FakeClock, script: dict[str, tuple[float, Any]],
+) -> list[tuple[str, float]]:
+    """Replace requests.get: each path maps to (seconds taken, JSON body or None for a stall)."""
+    calls: list[tuple[str, float]] = []
+
+    def read(url: str, *, timeout: float) -> Mock:
+        path = next((key for key in script if key in url), None)
+        if path is None:
+            pytest.fail("unexpected printer read")
+        calls.append((path, timeout))
+        seconds, body = script[path]
+        if body is None or seconds > timeout:
+            clock.now += timeout
+            raise moonraker_client.requests.Timeout()
+        clock.now += seconds
+        response = Mock()
+        response.json.return_value = body
+        return response
+
+    monkeypatch.setattr(moonraker_client.requests, "get", read)
+    return calls
 
 
 def test_companion_app_exposes_only_get_inventory(printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -583,3 +621,144 @@ def test_spoolman_disabled_reports_layout_without_spool_ids(
         (s["id"], s["position"], s["state"], s["spool_id"], s["verified_loaded"]) for s in result["slots"]
     ] == [("T0", 1, "unknown", None, False), ("lane1", 2, "loaded", None, False)]
     assert result["slots"][1]["material"] == "PLA"
+
+
+def test_snapshot_is_shared_for_the_cache_window(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(printer_inventory, "_now", clock)
+    monkeypatch.setattr(printer_inventory, "_SNAPSHOT_TTL", 2.0)
+    query = Mock(return_value={"webhooks": {"state": "ready"}})
+    monkeypatch.setattr(printer_inventory, "query_objects", query)
+    with TestClient(inventory_app) as client:
+        first = client.get("/api/printers").json()
+        app_state.pending_spool_toolhead = {"spoolman_id": 19}
+        clock.now = 1001.5
+        assert client.get("/api/printers").json() == first
+        assert query.call_count == 1
+
+        printer_inventory.printer_snapshot()["slots"].append("caller edit")
+        assert printer_inventory.printer_snapshot() == first
+        assert query.call_count == 1
+
+        clock.now = 1002.0
+        refreshed = client.get("/api/printers").json()
+    assert query.call_count == 2
+    assert first["staged"] == []
+    assert refreshed["staged"] == [{"kind": "toolhead_stage", "spool_id": 19}]
+
+
+def test_concurrent_requests_share_one_moonraker_read(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(printer_inventory, "_now", FakeClock())
+    monkeypatch.setattr(printer_inventory, "_SNAPSHOT_TTL", 2.0)
+
+    def slow_read(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        time.sleep(0.05)
+        return {"webhooks": {"state": "ready"}}
+
+    query = Mock(side_effect=slow_read)
+    monkeypatch.setattr(printer_inventory, "query_objects", query)
+    start = threading.Barrier(8)
+    results: list[dict[str, Any]] = []
+
+    def request() -> None:
+        start.wait(timeout=5)
+        results.append(printer_inventory.printer_snapshot())
+
+    threads = [threading.Thread(target=request) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(results) == 8
+    assert query.call_count == 1
+    assert all(result == results[0] for result in results)
+
+
+def test_stalled_moonraker_costs_one_read_and_logs_at_debug(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    printer["toolheads"] = ["T0"]
+    printer["scanners"] = {"fixture-reader": {"action": "afc_stage"}}
+    printer["happy_hare"] = {"enabled": True, "num_gates": 2}
+    clock = FakeClock()
+    monkeypatch.setattr(printer_inventory, "_now", clock)
+    calls = _scripted_reads(monkeypatch, clock, {"/printer/objects/query": (0.0, None)})
+    caplog.set_level(logging.DEBUG)
+
+    result = printer_inventory.printer_snapshot()
+    assert result["status"] == "unavailable"
+    assert [slot["state"] for slot in result["slots"]] == ["unavailable"] * 3
+    assert calls == [("/printer/objects/query", 2.0)]
+    assert clock.now - 1000.0 == 2.0
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert any("timed out" in record.getMessage() for record in caplog.records)
+
+
+def test_follow_up_reads_on_afc_and_happy_hare_share_the_request_budget(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    printer["toolheads"] = ["T0"]
+    printer["scanners"] = {"fixture-reader": {"action": "afc_stage"}}
+    printer["happy_hare"] = {"enabled": True, "num_gates": 2}
+    clock = FakeClock()
+    monkeypatch.setattr(printer_inventory, "_now", clock)
+    calls = _scripted_reads(monkeypatch, clock, {
+        "/printer/objects/query": (1.5, {"result": {"status": {
+            "webhooks": {"state": "ready"},
+            "save_variables": {"variables": {}},
+            "mmu": {"enabled": True, "num_gates": 2, "gate_status": [1, 1], "gate_spool_id": [17, 18]},
+            "configfile": {"settings": {}},
+        }}}),
+        "/printer/afc/status": (0.0, None),
+        "/server/config": (0.0, None),
+    })
+    caplog.set_level(logging.DEBUG)
+
+    result = printer_inventory.printer_snapshot()
+    assert calls == [("/printer/objects/query", 2.0), ("/printer/afc/status", 1.5)]
+    assert clock.now - 1000.0 == 3.0 == printer_inventory._REQUEST_BUDGET
+    assert result["status"] == "partial"
+    assert [(s["id"], s["state"], s["spool_id"]) for s in result["slots"]] == [
+        ("T0", "unknown", None), ("G0", "unknown", None), ("G1", "unknown", None),
+    ]
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_follow_up_reads_on_a_single_toolhead_share_the_request_budget(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    printer["scanners"] = {"fixture-reader": {"action": "toolhead", "toolhead": "T0"}}
+    printer["rest_api"]["single_toolhead"] = True
+    clock = FakeClock()
+    monkeypatch.setattr(printer_inventory, "_now", clock)
+    ready = {"result": {"status": {"webhooks": {"state": "ready"}, "save_variables": {"variables": {}}}}}
+    catalogue = {"result": {"config": {"spoolman": {"server": "https://spoolman.invalid"}}}}
+    script = {
+        "/printer/objects/query": (0.5, ready),
+        "/server/config": (1.5, catalogue),
+        "/server/spoolman/spool_id": (0.0, None),
+    }
+    calls = _scripted_reads(monkeypatch, clock, script)
+    caplog.set_level(logging.DEBUG)
+
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert calls == [
+        ("/printer/objects/query", 2.0), ("/server/config", 2.0), ("/server/spoolman/spool_id", 1.0),
+    ]
+    assert clock.now - 1000.0 == 3.0
+    assert (slot["state"], slot["spool_id"]) == ("unknown", None)
+
+    # No budget left after the catalogue read: the spool read is skipped.
+    calls.clear()
+    started = clock.now
+    script["/printer/objects/query"] = (1.0, ready)
+    script["/server/config"] = (2.0, catalogue)
+    [slot] = printer_inventory.printer_snapshot()["slots"]
+    assert calls == [("/printer/objects/query", 2.0), ("/server/config", 2.0)]
+    assert clock.now - started == 3.0
+    assert (slot["state"], slot["spool_id"]) == ("unknown", None)
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]

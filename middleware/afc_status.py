@@ -291,7 +291,7 @@ def _sync_lane_state_single(lane_name: str, data: dict) -> None:
     _publish_lane_actions(lane_name, action, pending, newly_loaded, "WS")
 
 
-def _fetch_afc_status(timeout: float = 5.0) -> dict | None:
+def _fetch_afc_status(timeout: float = 5.0, quiet: bool = False) -> dict | None:
     """
     Fetches the current AFC status from Moonraker.
 
@@ -318,17 +318,21 @@ def _fetch_afc_status(timeout: float = 5.0) -> dict | None:
         logger.debug("AFC status: Moonraker not reachable")
         return None
     except requests.Timeout:
-        logger.warning("AFC status: Moonraker request timed out")
+        logger.log(logging.DEBUG if quiet else logging.WARNING,
+                   "AFC status: Moonraker request timed out")
         return None
     except requests.HTTPError as e:
         # 404 likely means AFC is not installed
         if e.response is not None and e.response.status_code == 404:
-            logger.warning("AFC status: endpoint not found — AFC may not be installed")
+            logger.log(logging.DEBUG if quiet else logging.WARNING,
+                       "AFC status: endpoint not found — AFC may not be installed")
         else:
-            logger.exception("AFC status: HTTP error")
+            logger.log(logging.DEBUG if quiet else logging.ERROR,
+                       "AFC status: HTTP error", exc_info=True)
         return None
     except Exception:
-        logger.exception("AFC status: unexpected error")
+        logger.log(logging.DEBUG if quiet else logging.ERROR,
+                   "AFC status: unexpected error", exc_info=True)
         return None
 
 

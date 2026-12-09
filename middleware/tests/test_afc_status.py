@@ -534,6 +534,20 @@ class TestFetchAfcStatus(unittest.TestCase):
         result = _fetch_afc_status()
         assert result is None
 
+    @patch("requests.get")
+    def test_quiet_timeout_and_404_log_at_debug(self, mock_get):
+        import requests as req
+        missing = MagicMock()
+        missing.status_code = 404
+        missing.raise_for_status.side_effect = req.HTTPError(response=missing)
+        for failure in ({"side_effect": req.Timeout()}, {"return_value": missing}):
+            mock_get.configure_mock(side_effect=None, return_value=None)
+            mock_get.configure_mock(**failure)
+            with self.assertLogs("afc_status", level="DEBUG") as logs:
+                assert _fetch_afc_status() is None
+                assert _fetch_afc_status(quiet=True) is None
+            assert [r.levelname for r in logs.records] == ["WARNING", "DEBUG"]
+
 
 if __name__ == "__main__":
     unittest.main()

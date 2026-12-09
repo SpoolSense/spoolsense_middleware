@@ -39,14 +39,15 @@ def send_gcode(moonraker: str, script: str, timeout: float = DEFAULT_TIMEOUT) ->
 
 
 def query_objects(moonraker: str, query: str, timeout: float = DEFAULT_TIMEOUT,
-                  context: str = "moonraker") -> dict | None:
+                  context: str = "moonraker", quiet: bool = False) -> dict | None:
     """
     GET /printer/objects/query?<query> and unwrap to the result.status dict.
 
     `query` is the raw query-string portion (e.g. "mmu", "print_stats",
     "gcode_macro%20ASSIGN_SPOOL", or multiple objects joined with "&").
     `context` prefixes log messages so operators can tell which subsystem
-    a failure belongs to.
+    a failure belongs to. `quiet` logs every failure at debug, for reads
+    triggered by outside clients that poll.
 
     Returns the status dict, or None on any failure (logged, never raises).
     """
@@ -64,10 +65,12 @@ def query_objects(moonraker: str, query: str, timeout: float = DEFAULT_TIMEOUT,
         logger.debug("%s: Moonraker not reachable", context)
         return None
     except requests.Timeout:
-        logger.warning("%s: Moonraker request timed out", context)
+        logger.log(logging.DEBUG if quiet else logging.WARNING,
+                   "%s: Moonraker request timed out", context)
         return None
     except Exception:
-        logger.exception("%s: unexpected error querying %r", context, query)
+        logger.log(logging.DEBUG if quiet else logging.ERROR,
+                   "%s: unexpected error querying %r", context, query, exc_info=True)
         return None
 
 
@@ -91,7 +94,7 @@ def list_objects(moonraker: str, timeout: float = DEFAULT_TIMEOUT) -> list | Non
         return None
 
 
-def get_active_spool_id(moonraker: str, timeout: float = DEFAULT_TIMEOUT):
+def get_active_spool_id(moonraker: str, timeout: float = DEFAULT_TIMEOUT, quiet: bool = False):
     """
     Fetch the active spool ID from Moonraker's Spoolman integration.
 
@@ -126,16 +129,19 @@ def get_active_spool_id(moonraker: str, timeout: float = DEFAULT_TIMEOUT):
         logger.debug("moonraker: not reachable fetching active spool")
         return FETCH_ERROR
     except requests.Timeout:
-        logger.warning("moonraker: active spool request timed out")
+        logger.log(logging.DEBUG if quiet else logging.WARNING,
+                   "moonraker: active spool request timed out")
         return FETCH_ERROR
     except requests.HTTPError as e:
         if e.response is not None and e.response.status_code == 404:
             logger.debug("moonraker: Spoolman integration not configured")
         else:
-            logger.exception("moonraker: HTTP error fetching active spool")
+            logger.log(logging.DEBUG if quiet else logging.ERROR,
+                       "moonraker: HTTP error fetching active spool", exc_info=True)
         return FETCH_ERROR
     except Exception:
-        logger.exception("moonraker: unexpected error fetching active spool")
+        logger.log(logging.DEBUG if quiet else logging.ERROR,
+                   "moonraker: unexpected error fetching active spool", exc_info=True)
         return FETCH_ERROR
 
 

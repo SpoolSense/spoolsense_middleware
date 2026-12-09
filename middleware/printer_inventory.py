@@ -1,12 +1,14 @@
 """Build a read-only snapshot of this installation's printer and assignments."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -21,6 +23,8 @@ from moonraker_client import FETCH_ERROR, get_active_spool_id, get_spoolman_serv
 _MAX_SLOTS = 64
 _MAX_POSITION = 4096
 _READ_TIMEOUT = 2.0
+_SNAPSHOT_TTL = 2.0
+_REQUEST_BUDGET = 3.0
 _TOOL = re.compile(r"[Tt](\d{1,4})")
 _COLOR = re.compile(r"[0-9a-fA-F]{6}")
 _PHASE_READY = "ready"
@@ -30,6 +34,12 @@ logger = logging.getLogger(__name__)
 _printer_id_lock = threading.Lock()
 # (state file path, printer ID), accessed under _printer_id_lock.
 _printer_id_memo: tuple[str, str] | None = None
+
+_now = time.monotonic
+# Held across the Moonraker reads so concurrent requests share one fetch.
+_snapshot_lock = threading.Lock()
+# (completion time, payload), accessed under _snapshot_lock.
+_snapshot_cache: tuple[float, dict[str, Any]] | None = None
 
 # Accessed under app_state.state_lock. Keep only this installation's last
 # observed layout per provider so an outage preserves physical positions.
@@ -131,6 +141,11 @@ def _installation_id() -> str:
         return printer_id
 
 
+def _timeout_left(deadline: float) -> float:
+    """Clamp the next Moonraker read to what remains of the request budget."""
+    return max(0.0, min(_READ_TIMEOUT, deadline - _now()))
+
+
 def _configured_targets(cfg: dict[str, Any]) -> tuple[list[int], list[str]]:
     scanner_configs = cfg.get("scanners", {}).values()
     tools = set()
@@ -157,6 +172,7 @@ def _tool_slots(
     namespace: str | None,
     moonraker_key: str,
     observed_at: str,
+    deadline: float,
 ) -> list[Slot]:
     global _last_tool_layout
     saved = (live or {}).get("save_variables")
@@ -178,10 +194,13 @@ def _tool_slots(
         and "t0_spool_id" not in variables and "active_tool" not in variables
     ):
         moonraker = cfg["moonraker_url"]
-        global_source = get_spoolman_server(moonraker, timeout=_READ_TIMEOUT)
+        timeout = _timeout_left(deadline)
+        global_source = get_spoolman_server(moonraker, timeout=timeout) if timeout > 0 else None
         reported_scope = _spoolman_namespace(global_source)
         if reported_scope == namespace:
-            active_spool = get_active_spool_id(moonraker, timeout=_READ_TIMEOUT)
+            timeout = _timeout_left(deadline)
+            if timeout > 0:
+                active_spool = get_active_spool_id(moonraker, timeout=timeout, quiet=True)
         elif reported_scope is not None:
             use_cached = False
     with app_state.state_lock:
@@ -315,6 +334,7 @@ def _happy_hare_slots(
     moonraker_key: str,
     first_position: int,
     observed_at: str,
+    deadline: float,
 ) -> list[Slot]:
     global _last_mmu_layout
     mmu = (live or {}).get("mmu")
@@ -332,7 +352,8 @@ def _happy_hare_slots(
             for gate in range(configured_count)
         ] if type(configured_count) is int and 1 <= configured_count <= _MAX_SLOTS else []
 
-    reported_url = get_spoolman_server(cfg["moonraker_url"], timeout=_READ_TIMEOUT) if namespace else None
+    timeout = _timeout_left(deadline) if namespace else 0.0
+    reported_url = get_spoolman_server(cfg["moonraker_url"], timeout=timeout) if timeout > 0 else None
     scope = namespace if namespace and _spoolman_namespace(reported_url) == namespace else None
     count = mmu.get("num_gates", configured_count)
     if type(count) is not int or not 1 <= count <= _MAX_SLOTS:
@@ -397,7 +418,7 @@ def _valid_layout(slots: list[Slot]) -> bool:
     )
 
 
-def printer_snapshot() -> dict[str, Any]:
+def _build_snapshot(deadline: float) -> dict[str, Any]:
     """Read Moonraker telemetry without changing assignments or touching Spoolman."""
     global _last_afc_layout
     with app_state.state_lock:
@@ -424,14 +445,17 @@ def printer_snapshot() -> dict[str, Any]:
         query += "&mmu"
     if use_afc:
         query += "&configfile=settings"
-    live = query_objects(moonraker, query, timeout=_READ_TIMEOUT, context="printer inventory")
+    live = query_objects(
+        moonraker, query, timeout=_timeout_left(deadline), context="printer inventory", quiet=True,
+    )
     webhook = live.get("webhooks") if isinstance(live, dict) else None
     if not isinstance(webhook, dict) or webhook.get("state") != _PHASE_READY:
         live = None
-    slots = _tool_slots(cfg, tools, live, namespace, moonraker_key, observed_at)
+    slots = _tool_slots(cfg, tools, live, namespace, moonraker_key, observed_at, deadline)
     if use_afc:
         first = slots[-1].position + 1 if slots else 1
-        data = _fetch_afc_status(timeout=_READ_TIMEOUT) if live is not None else None
+        timeout = _timeout_left(deadline) if live is not None else 0.0
+        data = _fetch_afc_status(timeout=timeout, quiet=True) if timeout > 0 else None
         configfile = (live or {}).get("configfile")
         settings = configfile.get("settings") if isinstance(configfile, dict) else None
         afc_data = _extract_afc_data(data) if isinstance(data, dict) else None
@@ -463,7 +487,7 @@ def printer_snapshot() -> dict[str, Any]:
         slots.extend(afc)
     if use_happy_hare:
         first = slots[-1].position + 1 if slots else 1
-        slots.extend(_happy_hare_slots(cfg, live, namespace, moonraker_key, first, observed_at))
+        slots.extend(_happy_hare_slots(cfg, live, namespace, moonraker_key, first, observed_at, deadline))
     if not _valid_layout(slots):
         slots = []
     status = "unavailable" if live is None else "partial"
@@ -481,3 +505,13 @@ def printer_snapshot() -> dict[str, Any]:
             for kind, value in pending if value
         ],
     }
+
+
+def printer_snapshot() -> dict[str, Any]:
+    """Return the inventory snapshot, shared between requests for a short time."""
+    global _snapshot_cache
+    with _snapshot_lock:
+        if _snapshot_cache is None or _now() - _snapshot_cache[0] >= _SNAPSHOT_TTL:
+            snapshot = _build_snapshot(_now() + _REQUEST_BUDGET)
+            _snapshot_cache = (_now(), snapshot)
+        return copy.deepcopy(_snapshot_cache[1])
