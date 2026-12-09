@@ -31,6 +31,9 @@ from config import (  # noqa: E402
     has_happy_hare_scanners,
     has_toolhead_scanners,
     has_toolhead_stage_scanners,
+    merge_url_login,
+    split_url_credentials,
+    url_without_login,
 )
 
 
@@ -537,6 +540,223 @@ class TestGateDerivationEndToEnd(unittest.TestCase):
             "mobile: {enabled: true, action: happy_hare_stage}\n"
         )
         self.assertEqual(cfg["toolheads"], ["G0", "G1", "G2"])
+
+
+def _load_yaml(yaml_text):
+    import tempfile, config as config_mod
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+        f.write(yaml_text)
+        path = f.name
+    old = config_mod.CONFIG_PATH
+    config_mod.CONFIG_PATH = path
+    try:
+        return config_mod.load_config()
+    finally:
+        config_mod.CONFIG_PATH = old
+        os.unlink(path)
+
+
+_CLEAN = "https://spoolman.example"
+_LOGIN = ("example_user", "example_password")
+_STORED_URL = "https://example_user:example_password@spoolman.example"
+
+
+class TestSplitUrlCredentials(unittest.TestCase):
+    """spoolman_url may carry a user:pass@ login (#127)."""
+
+    def test_url_without_login_is_returned_unchanged(self):
+        for url in ("http://spoolman:7912", "https://spoolman.example/",
+                    "http://spoolman:7912/path@x", "spoolman:7912", ""):
+            with self.subTest(url=url):
+                self.assertEqual(split_url_credentials(url), (url, None))
+
+    def test_login_is_split_off(self):
+        cases = {
+            "https://example_user:example_password@spoolman.example": (_CLEAN, _LOGIN),
+            "http://example_user:example_password@spoolman.example:7912/spoolman/":
+                ("http://spoolman.example:7912/spoolman/", _LOGIN),
+            "https://example_user:example_password@[2001:db8::1]:7912":
+                ("https://[2001:db8::1]:7912", _LOGIN),
+            "HTTPS://example_user:example_password@spoolman.example": (_CLEAN, _LOGIN),
+            "https://example_user@spoolman.example": (_CLEAN, ("example_user", "")),
+            "https://example_user:@spoolman.example": (_CLEAN, ("example_user", "")),
+            "https://@spoolman.example": (_CLEAN, None),
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(split_url_credentials(url), expected)
+
+    def test_special_characters_in_the_password(self):
+        cases = {
+            "https://example_user:p%40ss@spoolman.example": "p@ss",
+            "https://example_user:p@ss@spoolman.example": "p@ss",
+            "https://example_user:pa:ss@spoolman.example": "pa:ss",
+            "https://example_user:p%3Ass@spoolman.example": "p:ss",
+            "https://example_user:p%40ss%3Aw%25rd@spoolman.example": "p@ss:w%rd",
+            "https://example_user:50%off@spoolman.example": "50%off",
+        }
+        for url, password in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(split_url_credentials(url),
+                                 (_CLEAN, ("example_user", password)))
+
+    def test_matches_what_requests_reads_from_the_url(self):
+        from requests.utils import get_auth_from_url
+        for url in (
+            "https://example_user:example_password@spoolman.example",
+            "https://example_user:p%40ss%3Aw%25rd@spoolman.example",
+            "https://example_user:p@ss@spoolman.example",
+            "https://example%5Fuser:pa:ss@spoolman.example:7912/x",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(split_url_credentials(url)[1], get_auth_from_url(url))
+
+    def test_invalid_login_urls_raise_without_echoing_the_url(self):
+        cases = {
+            "example_user:example_password@spoolman.example:7912":
+                "has a login but does not start with http:// or https://",
+            "//example_user:example_password@spoolman.example":
+                "has a login but does not start with http:// or https://",
+            "ftp://example_user:example_password@spoolman.example":
+                "has a login but does not start with http:// or https://",
+            "https://example_user:example_password@": "has a login but no host",
+            "https://example_user:example[password@spoolman.example": "is not a valid URL",
+        }
+        for url, message in cases.items():
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as raised:
+                    split_url_credentials(url)
+                self.assertEqual(str(raised.exception), message)
+                self.assertIsNone(raised.exception.__cause__)
+
+
+class TestUrlWithoutLogin(unittest.TestCase):
+
+    def test_removes_the_login(self):
+        self.assertEqual(
+            url_without_login("http://example_user:example_password@moonraker.example:7125"),
+            "http://moonraker.example:7125",
+        )
+
+    def test_passes_through_values_without_a_login(self):
+        self.assertEqual(url_without_login("http://moonraker:7125"), "http://moonraker:7125")
+        self.assertEqual(url_without_login(""), "")
+        self.assertIsNone(url_without_login(None))
+
+    def test_unsplittable_login_url_is_masked(self):
+        self.assertEqual(
+            url_without_login("example_user:example_password@moonraker.example"),
+            "(invalid URL)",
+        )
+
+
+class TestMergeUrlLogin(unittest.TestCase):
+    """Web panel save rules for a URL login (#127)."""
+
+    def test_same_origin_keeps_the_stored_login(self):
+        cases = {
+            "https://spoolman.example": "https://example_user:example_password@spoolman.example",
+            "https://spoolman.example:443/":
+                "https://example_user:example_password@spoolman.example:443/",
+            "https://SPOOLMAN.example/spoolman":
+                "https://example_user:example_password@SPOOLMAN.example/spoolman",
+        }
+        for new_url, written in cases.items():
+            with self.subTest(new_url=new_url):
+                self.assertEqual(merge_url_login(new_url, _STORED_URL), written)
+
+    def test_different_origin_drops_the_stored_login(self):
+        for new_url in ("https://other.example", "http://spoolman.example",
+                        "https://spoolman.example:8443", "spoolman.example", ""):
+            with self.subTest(new_url=new_url):
+                self.assertEqual(merge_url_login(new_url, _STORED_URL), new_url)
+
+    def test_new_login_replaces_the_stored_one(self):
+        for new_url in ("https://new_user:new_password@spoolman.example",
+                        "https://new_user:new_password@other.example:7912/x"):
+            with self.subTest(new_url=new_url):
+                self.assertEqual(merge_url_login(new_url, _STORED_URL), new_url)
+
+    def test_login_is_written_percent_encoded(self):
+        self.assertEqual(
+            merge_url_login("https://example_user:p%40ss%3Aw%25rd@spoolman.example", None),
+            "https://example_user:p%40ss%3Aw%25rd@spoolman.example",
+        )
+
+    def test_kept_login_round_trips_through_the_config_file(self):
+        from urllib.parse import quote
+        user = "us:er@x"
+        for password in ("p@ss", "pa:ss", "p%40ss", "50%off", "sl/ash?q#f", "sp ace", "ünï", ""):
+            with self.subTest(password=password):
+                stored = "https://" + quote(user, safe="")
+                if password:
+                    stored += ":" + quote(password, safe="")
+                stored += "@spoolman.example"
+                kept = merge_url_login(_CLEAN, stored)
+                self.assertEqual(kept, stored)
+                self.assertEqual(split_url_credentials(kept), (_CLEAN, (user, password)))
+
+    def test_stored_value_without_a_usable_login(self):
+        for stored in (None, 42, "", _CLEAN, "example_user:example_password@spoolman.example"):
+            with self.subTest(stored=stored):
+                self.assertEqual(merge_url_login(_CLEAN, stored), _CLEAN)
+
+    def test_malformed_new_url_raises(self):
+        with self.assertRaises(ValueError) as raised:
+            merge_url_login("example_user:example_password@spoolman.example", _STORED_URL)
+        self.assertNotIn("example", str(raised.exception))
+
+
+class TestLoadConfigSpoolmanLogin(unittest.TestCase):
+    """load_config splits the login off spoolman_url (#127)."""
+
+    _BASE = (
+        "mqtt: {broker: b}\n"
+        "scanners: {aabbcc: {action: afc_stage}}\n"
+    )
+    _MOONRAKER = "moonraker_url: http://m:7125\n"
+
+    def test_login_is_split_off_at_load(self):
+        cfg = _load_yaml(
+            self._BASE + self._MOONRAKER
+            + 'spoolman_url: "https://example_user:p%40ss%3Aw%25rd@spoolman.example:7912/"\n'
+        )
+        self.assertEqual(cfg["spoolman_url"], "https://spoolman.example:7912")
+        self.assertEqual(cfg["_spoolman_auth"], ("example_user", "p@ss:w%rd"))
+
+    def test_url_without_login_is_unchanged(self):
+        cfg = _load_yaml(self._BASE + self._MOONRAKER + "spoolman_url: http://s:7912/\n")
+        self.assertEqual(cfg["spoolman_url"], "http://s:7912")
+        self.assertIsNone(cfg["_spoolman_auth"])
+
+    def test_tag_only_mode_has_no_login(self):
+        cfg = _load_yaml(self._BASE + self._MOONRAKER)
+        self.assertIsNone(cfg["spoolman_url"])
+        self.assertIsNone(cfg["_spoolman_auth"])
+
+    def test_auth_key_in_the_file_is_ignored(self):
+        cfg = _load_yaml(
+            self._BASE + self._MOONRAKER
+            + "spoolman_url: http://s:7912\n"
+            + "_spoolman_auth: [example_user, example_password]\n"
+        )
+        self.assertIsNone(cfg["_spoolman_auth"])
+
+    def test_malformed_login_url_exits_without_logging_it(self):
+        with self.assertLogs("config", level="ERROR") as logs, self.assertRaises(SystemExit):
+            _load_yaml(
+                self._BASE + self._MOONRAKER
+                + 'spoolman_url: "example_user:example_password@spoolman.example:7912"\n'
+            )
+        logged = "\n".join(logs.output)
+        self.assertIn("spoolman_url has a login but does not start with http:// or https://", logged)
+        self.assertNotIn("example_password", logged)
+
+    def test_moonraker_url_keeps_its_login(self):
+        cfg = _load_yaml(
+            self._BASE + "moonraker_url: http://example_user:example_password@m:7125/\n"
+        )
+        self.assertEqual(cfg["moonraker_url"], "http://example_user:example_password@m:7125")
 
 
 if __name__ == "__main__":

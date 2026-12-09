@@ -9,6 +9,8 @@ where config drives service creation and are easy to unit-test in isolation.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import threading
@@ -36,6 +38,7 @@ from spoolsense import (  # noqa: E402
     _discover_afc_lanes,
     _setup_websocket,
     _print_config_summary,
+    _log_startup,
 )
 
 
@@ -77,8 +80,20 @@ class TestSetupSpoolman(unittest.TestCase):
             sys.modules["spoolman.client"].SpoolmanClient = mock_client_cls
             _setup_spoolman()
 
-        mock_client_cls.assert_called_once_with("http://spoolman:7912")
+        mock_client_cls.assert_called_once_with("http://spoolman:7912", auth=None)
         self.assertIsNotNone(app_state.spoolman_client)
+
+    def test_passes_the_login_to_the_client(self) -> None:
+        _reset_app_state(spoolman_url="https://spoolman.example")
+        app_state.cfg["_spoolman_auth"] = ("example_user", "example_password")
+        mock_client_cls = MagicMock()
+
+        with patch.dict(sys.modules, {"spoolman": MagicMock(), "spoolman.client": MagicMock()}):
+            sys.modules["spoolman.client"].SpoolmanClient = mock_client_cls
+            _setup_spoolman()
+
+        mock_client_cls.assert_called_once_with(
+            "https://spoolman.example", auth=("example_user", "example_password"))
 
     def test_skips_when_no_url_configured(self) -> None:
         # Tag-only mode: no Spoolman URL means we never try to connect
@@ -278,6 +293,27 @@ class TestSetupWebsocket(unittest.TestCase):
 
         mock_ws.set_lane_names.assert_called_once_with(["lane1", "lane2"])
 
+    def test_login_reaches_the_websocket_but_not_the_log(self) -> None:
+        _reset_app_state(moonraker_url="http://example_user:example_password@moonraker.example:7125")
+        captured_urls: list[str] = []
+
+        def capture_ws(url: str) -> MagicMock:
+            captured_urls.append(url)
+            return MagicMock()
+
+        with patch("spoolsense.WEBSOCKET_AVAILABLE", True), \
+                patch("spoolsense.MoonrakerWebsocket", side_effect=capture_ws), \
+                self.assertLogs("spoolsense", level="INFO") as logs:
+            _setup_websocket([])
+
+        self.assertEqual(
+            captured_urls,
+            ["ws://example_user:example_password@moonraker.example:7125/websocket"],
+        )
+        logged = "\n".join(logs.output)
+        self.assertIn("Moonraker websocket: ws://moonraker.example:7125/websocket", logged)
+        self.assertNotIn("example_password", logged)
+
 
 # ── _print_config_summary ─────────────────────────────────────────────────────
 
@@ -316,6 +352,76 @@ class TestPrintConfigSummary(unittest.TestCase):
             _print_config_summary()
         except Exception as exc:
             self.fail(f"_print_config_summary() raised unexpectedly with scanners: {exc}")
+
+
+# ── URL logins stay out of --check-config and the startup log (#127) ──────────
+
+_MOONRAKER_WITH_LOGIN = "http://example_user:example_password@moonraker.example:7125"
+
+
+def _summary() -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        _print_config_summary()
+    return out.getvalue()
+
+
+class TestUrlLoginsHidden(unittest.TestCase):
+
+    def test_check_config_marks_basic_auth_and_hides_the_login(self) -> None:
+        _reset_app_state(spoolman_url="https://spoolman.example",
+                         moonraker_url=_MOONRAKER_WITH_LOGIN)
+        app_state.cfg["_spoolman_auth"] = ("example_user", "example_password")
+
+        lines = _summary().splitlines()
+
+        self.assertIn("  spoolman_url     : https://spoolman.example (basic auth)", lines)
+        self.assertIn("  moonraker_url    : http://moonraker.example:7125", lines)
+        self.assertNotIn("example_password", "\n".join(lines))
+
+    def test_check_config_without_a_login_is_unchanged(self) -> None:
+        _reset_app_state(spoolman_url="http://spoolman:7912")
+        lines = _summary().splitlines()
+        self.assertIn("  spoolman_url     : http://spoolman:7912", lines)
+        self.assertIn("  moonraker_url    : http://moonraker:7125", lines)
+
+    def test_check_config_tag_only_mode(self) -> None:
+        _reset_app_state(spoolman_url="")
+        self.assertIn("  spoolman_url     : not set (tag-only mode)", _summary().splitlines())
+
+    def test_check_config_cleans_a_login_left_in_the_spoolman_url(self) -> None:
+        _reset_app_state(spoolman_url="https://example_user:example_password@spoolman.example")
+        lines = _summary().splitlines()
+        self.assertIn("  spoolman_url     : https://spoolman.example", lines)
+        self.assertNotIn("example_password", "\n".join(lines))
+
+    def test_startup_log_marks_basic_auth_and_hides_the_login(self) -> None:
+        _reset_app_state(spoolman_url="https://spoolman.example",
+                         moonraker_url=_MOONRAKER_WITH_LOGIN)
+        app_state.cfg["_spoolman_auth"] = ("example_user", "example_password")
+
+        with self.assertLogs("spoolsense", level="INFO") as logs:
+            _log_startup()
+
+        messages = [record.getMessage() for record in logs.records]
+        self.assertIn("Spoolman: https://spoolman.example (basic auth)", messages)
+        self.assertIn("Moonraker: http://moonraker.example:7125", messages)
+        self.assertNotIn("example_password", "\n".join(messages))
+
+    def test_startup_log_without_a_login_is_unchanged(self) -> None:
+        _reset_app_state(spoolman_url="http://spoolman:7912")
+        with self.assertLogs("spoolsense", level="INFO") as logs:
+            _log_startup()
+        messages = [record.getMessage() for record in logs.records]
+        self.assertIn("Spoolman: http://spoolman:7912", messages)
+        self.assertIn("Moonraker: http://moonraker:7125", messages)
+
+    def test_startup_log_tag_only_mode(self) -> None:
+        _reset_app_state(spoolman_url="")
+        with self.assertLogs("spoolsense", level="INFO") as logs:
+            _log_startup()
+        self.assertIn("Spoolman: disabled (tag-only mode)",
+                      [record.getMessage() for record in logs.records])
 
 
 if __name__ == "__main__":

@@ -84,8 +84,9 @@ def _index_spools_by_uid(spools: list[dict]) -> tuple[dict[str, dict], int, int]
 
 
 class SpoolmanClient:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, auth: Optional[tuple[str, str]] = None):
         self.base_url = base_url.rstrip('/')
+        self.auth = auth
         self.cache = {}
         self._last_refresh = 0
 
@@ -100,7 +101,7 @@ class SpoolmanClient:
         try:
             # Only index active spools — archived spools with the same nfc_id
             # would overwrite the active entry and cause lookup failures (#49)
-            response = requests.get(f"{self.base_url}/api/v1/spool?archived=false", timeout=5)
+            response = requests.get(f"{self.base_url}/api/v1/spool?archived=false", auth=self.auth, timeout=5)
             response.raise_for_status()
             new_cache, native_count, legacy_count = _index_spools_by_uid(response.json())
             self.cache = new_cache
@@ -124,7 +125,7 @@ class SpoolmanClient:
     def get_spool_by_id(self, spool_id: int) -> Optional[dict]:
         """Fetch a single spool directly from Spoolman by ID. Returns None on failure."""
         try:
-            response = requests.get(f"{self.base_url}/api/v1/spool/{spool_id}", timeout=5)
+            response = requests.get(f"{self.base_url}/api/v1/spool/{spool_id}", auth=self.auth, timeout=5)
             response.raise_for_status()
             return response.json()
         except requests.RequestException:
@@ -149,6 +150,7 @@ class SpoolmanClient:
             response = requests.patch(
                 f"{self.base_url}/api/v1/spool/{spool_id}",
                 json=payload,
+                auth=self.auth,
                 timeout=5,
             )
             response.raise_for_status()
