@@ -600,6 +600,13 @@ class TestSplitUrlCredentials(unittest.TestCase):
                 self.assertEqual(split_url_credentials(url),
                                  (_CLEAN, ("example_user", password)))
 
+    def test_login_split_off_keeps_path_query_and_fragment(self):
+        url = "https://example_user:example_password@spoolman.example:7912/spoolman/?q=1#frag"
+        self.assertEqual(
+            split_url_credentials(url),
+            ("https://spoolman.example:7912/spoolman/?q=1#frag", _LOGIN),
+        )
+
     def test_matches_what_requests_reads_from_the_url(self):
         from requests.utils import get_auth_from_url
         for url in (
@@ -642,6 +649,9 @@ class TestUrlWithoutLogin(unittest.TestCase):
         self.assertEqual(url_without_login("http://moonraker:7125"), "http://moonraker:7125")
         self.assertEqual(url_without_login(""), "")
         self.assertIsNone(url_without_login(None))
+
+    def test_other_non_string_values_pass_through(self):
+        self.assertEqual(url_without_login(42), 42)
 
     def test_unsplittable_login_url_is_masked(self):
         self.assertEqual(
@@ -695,6 +705,26 @@ class TestMergeUrlLogin(unittest.TestCase):
                 kept = merge_url_login(_CLEAN, stored)
                 self.assertEqual(kept, stored)
                 self.assertEqual(split_url_credentials(kept), (_CLEAN, (user, password)))
+
+    def test_stored_explicit_default_port_still_matches(self):
+        # Default-port fill-in applies to the stored side too: :443 equals no port
+        self.assertEqual(
+            merge_url_login(_CLEAN, "https://example_user:example_password@spoolman.example:443"),
+            _STORED_URL,
+        )
+
+    def test_ipv6_origin_keeps_the_stored_login(self):
+        stored = "https://example_user:example_password@[2001:db8::1]:7912"
+        self.assertEqual(merge_url_login("https://[2001:db8::1]:7912", stored), stored)
+
+    def test_empty_password_is_written_without_the_colon(self):
+        self.assertEqual(merge_url_login("https://example_user:@spoolman.example", None),
+                         "https://example_user@spoolman.example")
+
+    def test_empty_userinfo_keeps_the_stored_login(self):
+        # https://@host splits to no login, so the same-origin keep rule applies
+        self.assertEqual(merge_url_login("https://@spoolman.example", _STORED_URL),
+                         _STORED_URL)
 
     def test_stored_value_without_a_usable_login(self):
         for stored in (None, 42, "", _CLEAN, "example_user:example_password@spoolman.example"):
@@ -751,6 +781,19 @@ class TestLoadConfigSpoolmanLogin(unittest.TestCase):
         logged = "\n".join(logs.output)
         self.assertIn("spoolman_url has a login but does not start with http:// or https://", logged)
         self.assertNotIn("example_password", logged)
+
+    def test_happy_hare_stage_accepts_a_login_url(self):
+        # Cross-stage: the split runs before the happy_hare spoolman_url check,
+        # so a login URL satisfies it and the stored value lands clean.
+        cfg = _load_yaml(
+            "mqtt: {broker: b}\n"
+            "moonraker_url: http://m:7125\n"
+            "scanners: {vethh: {action: happy_hare_stage}}\n"
+            "happy_hare: {enabled: true, num_gates: 3}\n"
+            'spoolman_url: "https://example_user:example_password@spoolman.example"\n'
+        )
+        self.assertEqual(cfg["spoolman_url"], _CLEAN)
+        self.assertEqual(cfg["_spoolman_auth"], _LOGIN)
 
     def test_moonraker_url_keeps_its_login(self):
         cfg = _load_yaml(

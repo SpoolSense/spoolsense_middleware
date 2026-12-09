@@ -95,6 +95,36 @@ class TestSetupSpoolman(unittest.TestCase):
         mock_client_cls.assert_called_once_with(
             "https://spoolman.example", auth=("example_user", "example_password"))
 
+    def test_login_from_a_loaded_config_reaches_the_client(self) -> None:
+        # Cross-stage: load_config splits the login off a real YAML file and
+        # _setup_spoolman wires the clean URL plus the decoded auth tuple.
+        import tempfile
+        import config as config_mod
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write(
+                "mqtt: {broker: b}\n"
+                "moonraker_url: http://m:7125\n"
+                "scanners: {aabbcc: {action: afc_stage}}\n"
+                'spoolman_url: "https://example_user:example_password@spoolman.example:7912/"\n'
+            )
+            path = f.name
+        old = config_mod.CONFIG_PATH
+        config_mod.CONFIG_PATH = path
+        try:
+            app_state.cfg = config_mod.load_config()
+        finally:
+            config_mod.CONFIG_PATH = old
+            os.unlink(path)
+        app_state.spoolman_client = None
+        mock_client_cls = MagicMock()
+
+        with patch.dict(sys.modules, {"spoolman": MagicMock(), "spoolman.client": MagicMock()}):
+            sys.modules["spoolman.client"].SpoolmanClient = mock_client_cls
+            _setup_spoolman()
+
+        mock_client_cls.assert_called_once_with(
+            "https://spoolman.example:7912", auth=("example_user", "example_password"))
+
     def test_skips_when_no_url_configured(self) -> None:
         # Tag-only mode: no Spoolman URL means we never try to connect
         _reset_app_state(spoolman_url="")
