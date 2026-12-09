@@ -607,11 +607,30 @@ async def confirm_deduction(uid: str, request: Request) -> DeductionConfirmRespo
 
 # ── Web config panel endpoints ───────────────────────────────────────────────
 
+_MQTT_CREDENTIAL_KEYS = ("username", "password")
+
+
+def _redacted_full_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of cfg with the MQTT login replaced by mqtt.has_password.
+
+    The top level and the mqtt section are new dicts, so the caller's config
+    (app_state.cfg, which feeds the live MQTT client) is never changed.
+    """
+    mqtt = cfg.get("mqtt")
+    if not isinstance(mqtt, dict):
+        mqtt = {}
+    safe_mqtt = {k: v for k, v in mqtt.items() if k not in _MQTT_CREDENTIAL_KEYS}
+    safe_mqtt["has_password"] = bool(mqtt.get("password"))
+    redacted = dict(cfg)
+    redacted["mqtt"] = safe_mqtt
+    return redacted
+
+
 @app.get("/api/full-config")
 def get_full_config() -> dict[str, Any]:
-    """Return the full middleware config for the web panel."""
+    """Return the middleware config for the web panel, minus the MQTT login."""
     from spoolsense import __version__
-    cfg = dict(app_state.cfg)
+    cfg = _redacted_full_config(app_state.cfg)
     cfg["_version"] = __version__
     return cfg
 

@@ -4,9 +4,11 @@ processing, and assign-tool ASSIGN_SPOOL macro dispatch.
 """
 from __future__ import annotations
 
+import copy
 import os
 import sys
 import threading
+import types
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -43,7 +45,7 @@ with (
     patch("activation._activate_from_scan"),
     patch("publishers.klipper._send_gcode"),
 ):
-    from rest_api import app  # noqa: E402
+    from rest_api import app, _redacted_full_config  # noqa: E402
 
 client = TestClient(app)
 
@@ -764,6 +766,154 @@ class TestSaveConfigDockerRestart(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             mock_popen.assert_called_once()
             mock_timer.assert_not_called()
+        finally:
+            os.unlink(tmp)
+
+
+_STORED_MQTT = {
+    "broker": "mqtt.example.local",
+    "port": 1883,
+    "username": "example_user",
+    "password": "example_password",
+}
+
+
+class TestFullConfigRedaction(unittest.TestCase):
+    """GET /api/full-config must never return the MQTT login (#135)."""
+
+    def setUp(self) -> None:
+        _reset_app_state()
+
+    def _get(self):
+        # The handler imports the service entry point for its version string;
+        # a stub keeps this test independent of that module.
+        stub = types.ModuleType("spoolsense")
+        stub.__version__ = "0.0.0-test"
+        with patch.dict(sys.modules, {"spoolsense": stub}):
+            resp = client.get("/api/full-config")
+        self.assertEqual(resp.status_code, 200)
+        return resp
+
+    def test_login_left_out_and_has_password_true(self) -> None:
+        app_state.cfg["mqtt"] = dict(_STORED_MQTT)
+        resp = self._get()
+        self.assertEqual(resp.json()["mqtt"], {
+            "broker": "mqtt.example.local",
+            "port": 1883,
+            "has_password": True,
+        })
+        self.assertNotIn("example_user", resp.text)
+        self.assertNotIn("example_password", resp.text)
+
+    def test_has_password_false_without_a_password(self) -> None:
+        for label, password in (("none", None), ("empty", "")):
+            with self.subTest(password=label):
+                app_state.cfg["mqtt"] = dict(_STORED_MQTT, password=password)
+                self.assertEqual(self._get().json()["mqtt"], {
+                    "broker": "mqtt.example.local",
+                    "port": 1883,
+                    "has_password": False,
+                })
+
+    def test_has_password_false_when_password_key_missing(self) -> None:
+        mqtt = dict(_STORED_MQTT)
+        del mqtt["password"]
+        app_state.cfg["mqtt"] = mqtt
+        self.assertEqual(self._get().json()["mqtt"], {
+            "broker": "mqtt.example.local",
+            "port": 1883,
+            "has_password": False,
+        })
+
+    def test_missing_mqtt_section(self) -> None:
+        self.assertNotIn("mqtt", app_state.cfg)
+        self.assertEqual(self._get().json()["mqtt"], {"has_password": False})
+
+    def test_other_fields_and_version_kept(self) -> None:
+        app_state.cfg["mqtt"] = dict(_STORED_MQTT)
+        body = self._get().json()
+        self.assertEqual(body["moonraker_url"], "http://moonraker:7125")
+        self.assertEqual(body["low_spool_threshold"], 100)
+        self.assertEqual(body["scanners"],
+                         {"ecb338": {"action": "afc_lane", "lane": "lane1"}})
+        self.assertEqual(body["_version"], "0.0.0-test")
+
+    def test_app_state_cfg_not_changed(self) -> None:
+        app_state.cfg["mqtt"] = dict(_STORED_MQTT)
+        before = copy.deepcopy(app_state.cfg)
+        self._get()
+        second = self._get()
+        self.assertEqual(app_state.cfg, before)
+        self.assertNotIn("_version", app_state.cfg)
+        self.assertTrue(second.json()["mqtt"]["has_password"])
+
+    def test_helper_returns_new_dicts(self) -> None:
+        cfg = {"mqtt": dict(_STORED_MQTT), "low_spool_threshold": 100}
+        out = _redacted_full_config(cfg)
+        self.assertIsNot(out, cfg)
+        self.assertIsNot(out["mqtt"], cfg["mqtt"])
+        self.assertEqual(cfg["mqtt"], _STORED_MQTT)
+        self.assertEqual(out["low_spool_threshold"], 100)
+
+    def test_helper_shallow_copies_other_sections(self) -> None:
+        # Spec: keys other than mqtt pass through as the same objects
+        # (shallow copy), so a deep-copying helper must fail here.
+        scanners = {"ecb338": {"action": "afc_lane", "lane": "lane1"}}
+        cfg = {"mqtt": dict(_STORED_MQTT), "scanners": scanners}
+        out = _redacted_full_config(cfg)
+        self.assertIs(out["scanners"], scanners)
+
+    def test_helper_tolerates_non_dict_mqtt(self) -> None:
+        for value in (None, "broken"):
+            with self.subTest(mqtt=value):
+                self.assertEqual(_redacted_full_config({"mqtt": value})["mqtt"],
+                                 {"has_password": False})
+
+    def test_helper_recomputes_stored_has_password(self) -> None:
+        cfg = {"mqtt": {"broker": "mqtt.example.local", "has_password": True}}
+        self.assertEqual(_redacted_full_config(cfg)["mqtt"],
+                         {"broker": "mqtt.example.local", "has_password": False})
+
+
+class TestSaveConfigKeepsMqttLogin(unittest.TestCase):
+    """The panel sends only broker and port; the stored MQTT login must
+    survive the save (#135)."""
+
+    def test_stored_username_and_password_survive_panel_save(self) -> None:
+        import tempfile
+        stored = {
+            "moonraker_url": "http://old:7125",
+            "mqtt": dict(_STORED_MQTT),
+            "scanners": {"ecb338": {"action": "afc_lane", "lane": "lane1"}},
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("moonraker_url: http://old:7125\n")
+            tmp = f.name
+        try:
+            # yaml may be stubbed at import time in this module, so drive the
+            # load/dump boundary directly instead of reading the file back.
+            with patch("rest_api.CONFIG_PATH", tmp), \
+                 patch("rest_api.yaml") as mock_yaml, \
+                 patch("rest_api.threading.Timer"), \
+                 patch("rest_api.subprocess.Popen"):
+                mock_yaml.safe_load.return_value = stored
+                resp = client.post("/api/save-config", json={
+                    "moonraker_url": "http://moonraker:7125",
+                    "spoolman_url": "",
+                    "mqtt": {"broker": "mqtt2.example.local", "port": 1884},
+                })
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(resp.json()["success"])
+            mock_yaml.dump.assert_called_once()
+            saved = mock_yaml.dump.call_args[0][0]
+            self.assertEqual(saved["mqtt"], {
+                "broker": "mqtt2.example.local",
+                "port": 1884,
+                "username": "example_user",
+                "password": "example_password",
+            })
+            self.assertEqual(saved["scanners"],
+                             {"ecb338": {"action": "afc_lane", "lane": "lane1"}})
         finally:
             os.unlink(tmp)
 
