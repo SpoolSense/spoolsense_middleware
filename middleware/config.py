@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 
 import yaml
@@ -20,6 +21,8 @@ CONFIG_PATH: str = os.path.expanduser("~/SpoolSense/config.yaml")
 VALID_ACTIONS: tuple[str, ...] = (
     "afc_stage", "afc_lane", "toolhead", "toolhead_stage", "happy_hare_stage",
 )
+
+_MOBILE_TOOLHEAD = re.compile(r"[Tt]\d{1,4}")
 
 DEFAULTS: dict = {
     "mqtt": {
@@ -321,8 +324,12 @@ def _validate_mobile(config: dict) -> None:
     if mobile_action not in ("afc_stage", "toolhead_stage", "toolhead", "happy_hare_stage"):
         _config_error("mobile.action must be afc_stage, toolhead_stage, toolhead, "
                       "or happy_hare_stage (got %s)", mobile_action)
-    if mobile_action == "toolhead" and not mobile.get("toolhead"):
-        _config_error("mobile.action 'toolhead' requires a 'toolhead' field (e.g. T0)")
+    if mobile_action == "toolhead":
+        toolhead = mobile.get("toolhead")
+        if toolhead is None or toolhead == "":
+            _config_error("mobile.action 'toolhead' requires a 'toolhead' field (e.g. T0)")
+        if not isinstance(toolhead, str) or not _MOBILE_TOOLHEAD.fullmatch(toolhead):
+            _config_error("mobile.toolhead must be a tool name such as T0 (got %r)", toolhead)
     if mobile_action == "happy_hare_stage":
         if not config.get("happy_hare", {}).get("enabled"):
             _config_error("mobile.action 'happy_hare_stage' requires happy_hare.enabled: true")
@@ -366,7 +373,10 @@ def _validate_mobile(config: dict) -> None:
 
 def _validate_rest_api(config: dict) -> None:
     """Validate the opt-in companion inventory listener."""
-    settings = config.setdefault("rest_api", {})
+    # An empty `rest_api:` heading parses as null.
+    if config.get("rest_api") is None:
+        config["rest_api"] = {}
+    settings = config["rest_api"]
     if not isinstance(settings, dict):
         _config_error("rest_api must be a mapping")
     enabled = settings.setdefault("enabled", False)

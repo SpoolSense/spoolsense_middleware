@@ -1,8 +1,15 @@
 """Build a read-only snapshot of this installation's printer and assignments."""
 from __future__ import annotations
 
+import copy
 import hashlib
+import json
+import logging
+import os
 import re
+import threading
+import time
+import uuid
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -16,9 +23,23 @@ from moonraker_client import FETCH_ERROR, get_active_spool_id, get_spoolman_serv
 _MAX_SLOTS = 64
 _MAX_POSITION = 4096
 _READ_TIMEOUT = 2.0
+_SNAPSHOT_TTL = 2.0
+_REQUEST_BUDGET = 3.0
 _TOOL = re.compile(r"[Tt](\d{1,4})")
 _COLOR = re.compile(r"[0-9a-fA-F]{6}")
 _PHASE_READY = "ready"
+
+logger = logging.getLogger(__name__)
+
+_printer_id_lock = threading.Lock()
+# (state file path, printer ID), accessed under _printer_id_lock.
+_printer_id_memo: tuple[str, str] | None = None
+
+_now = time.monotonic
+# Held across the Moonraker reads so concurrent requests share one fetch.
+_snapshot_lock = threading.Lock()
+# (completion time, payload), accessed under _snapshot_lock.
+_snapshot_cache: tuple[float, dict[str, Any]] | None = None
 
 # Accessed under app_state.state_lock. Keep only this installation's last
 # observed layout per provider so an outage preserves physical positions.
@@ -43,7 +64,7 @@ class Slot:
 
 @dataclass(frozen=True)
 class CachedSlotLayout:
-    printer_id: str
+    moonraker_key: str
     namespace: str | None
     observed_at: str
     slots: tuple[Slot, ...]
@@ -90,6 +111,52 @@ def _spoolman_namespace(value: object) -> str | None:
         return None
 
 
+def _installation_id() -> str:
+    """Return the printer ID saved for this installation. Never raises."""
+    global _printer_id_memo
+    path = app_state.PRINTER_ID_FILE
+    with _printer_id_lock:
+        if _printer_id_memo is not None and _printer_id_memo[0] == path:
+            return _printer_id_memo[1]
+        printer_id = None
+        try:
+            with open(path) as f:
+                stored = json.load(f).get("printer_id")
+            if isinstance(stored, str):
+                printer_id = str(uuid.UUID(stored))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            # An existing file that cannot be read must survive: overwriting
+            # it with a new ID would break the stability this file provides.
+            logger.warning(
+                "printer inventory: cannot read %s (%s); using a temporary ID without overwriting the file",
+                path, exc,
+            )
+            _printer_id_memo = (path, str(uuid.uuid4()))
+            return _printer_id_memo[1]
+        except (ValueError, AttributeError):
+            pass
+        if printer_id is None:
+            printer_id = str(uuid.uuid4())
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path + ".tmp", "w") as f:
+                    json.dump({"printer_id": printer_id}, f)
+                os.replace(path + ".tmp", path)
+            except OSError:
+                logger.warning(
+                    "printer inventory: could not save %s; the printer ID will change on restart", path,
+                )
+        _printer_id_memo = (path, printer_id)
+        return printer_id
+
+
+def _timeout_left(deadline: float) -> float:
+    """Clamp the next Moonraker read to what remains of the request budget."""
+    return max(0.0, min(_READ_TIMEOUT, deadline - _now()))
+
+
 def _configured_targets(cfg: dict[str, Any]) -> tuple[list[int], list[str]]:
     scanner_configs = cfg.get("scanners", {}).values()
     tools = set()
@@ -102,7 +169,8 @@ def _configured_targets(cfg: dict[str, Any]) -> tuple[list[int], list[str]]:
         if scanner.get("action") == "afc_lane" and _text(scanner.get("lane")):
             lanes.append(scanner["lane"])
     if cfg.get("mobile", {}).get("action") == "toolhead":
-        match = _TOOL.fullmatch(cfg["mobile"].get("toolhead", ""))
+        target = cfg["mobile"].get("toolhead")
+        match = _TOOL.fullmatch(target) if isinstance(target, str) else None
         if match and int(match[1]) + 1 <= _MAX_POSITION:
             tools.add(int(match[1]))
     return sorted(tools), list(dict.fromkeys(lanes))
@@ -113,8 +181,9 @@ def _tool_slots(
     tools: list[int],
     live: dict[str, Any] | None,
     namespace: str | None,
-    printer_id: str,
+    moonraker_key: str,
     observed_at: str,
+    deadline: float,
 ) -> list[Slot]:
     global _last_tool_layout
     saved = (live or {}).get("save_variables")
@@ -136,10 +205,13 @@ def _tool_slots(
         and "t0_spool_id" not in variables and "active_tool" not in variables
     ):
         moonraker = cfg["moonraker_url"]
-        global_source = get_spoolman_server(moonraker, timeout=_READ_TIMEOUT)
+        timeout = _timeout_left(deadline)
+        global_source = get_spoolman_server(moonraker, timeout=timeout) if timeout > 0 else None
         reported_scope = _spoolman_namespace(global_source)
         if reported_scope == namespace:
-            active_spool = get_active_spool_id(moonraker, timeout=_READ_TIMEOUT)
+            timeout = _timeout_left(deadline)
+            if timeout > 0:
+                active_spool = get_active_spool_id(moonraker, timeout=timeout, quiet=True)
         elif reported_scope is not None:
             use_cached = False
     with app_state.state_lock:
@@ -147,11 +219,10 @@ def _tool_slots(
     previous = (
         {slot.id: slot for slot in cached.slots}
         if use_cached and cached is not None
-        and cached.printer_id == printer_id and cached.namespace == namespace
+        and cached.moonraker_key == moonraker_key and cached.namespace == namespace
         else {}
     )
     slots = []
-    kind = "toolhead_stage" if has_toolhead_stage_scanners(cfg) else "toolhead"
     for number in tools:
         name = f"T{number}"
         stored_key = f"t{number}_spool_id"
@@ -169,10 +240,10 @@ def _tool_slots(
         # logical assignment. Tool pickup and stored variables do not sense
         # whether filament is physically present.
         state = "last_known" if assigned else "unknown" if live is not None else "unavailable"
-        slots.append(Slot(name, name, number + 1, kind, state, spool_id=assigned, observed_at=reported_at))
+        slots.append(Slot(name, name, number + 1, "toolhead", state, spool_id=assigned, observed_at=reported_at))
     with app_state.state_lock:
         if _last_tool_layout is None or observed_at >= _last_tool_layout.observed_at:
-            _last_tool_layout = CachedSlotLayout(printer_id, namespace, observed_at, tuple(slots))
+            _last_tool_layout = CachedSlotLayout(moonraker_key, namespace, observed_at, tuple(slots))
     return slots
 
 
@@ -229,7 +300,7 @@ def _afc_slots(
                 spool_id=assigned,
                 observed_at=observed_at,
                 color_hex=_color(lane.get("color")) if state == "loaded" else None,
-                material=_text(lane.get("material")),
+                material=_text(lane.get("material")) if state == "loaded" else None,
             ))
         next_position += ordered[-1][0]
     return slots or None
@@ -241,26 +312,26 @@ def _gate_value(status: dict[str, Any], key: str, gate: int) -> Any:
 
 
 def _cached_unavailable_slots(
-    cached: CachedSlotLayout | None, printer_id: str, namespace: str | None,
+    cached: CachedSlotLayout | None, moonraker_key: str, namespace: str | None,
 ) -> list[Slot] | None:
-    if cached is None or cached.printer_id != printer_id:
+    if cached is None or cached.moonraker_key != moonraker_key:
         return None
     scope_matches = namespace is not None and namespace == cached.namespace
     return [
         replace(
             slot, state="last_known" if scope_matches and slot.spool_id else "unavailable",
             spool_id=slot.spool_id if scope_matches else None,
-            verified_loaded=False, color_hex=None,
+            verified_loaded=False, color_hex=None, material=None,
         )
         for slot in cached.slots
     ]
 
 
 def _invalidate_changed_scope(
-    cached: CachedSlotLayout | None, printer_id: str, scope: str | None, observed_at: str,
+    cached: CachedSlotLayout | None, moonraker_key: str, scope: str | None, observed_at: str,
 ) -> CachedSlotLayout | None:
     if (
-        cached is not None and cached.printer_id == printer_id
+        cached is not None and cached.moonraker_key == moonraker_key
         and observed_at >= cached.observed_at and cached.namespace != scope
     ):
         return replace(cached, namespace=None, observed_at=observed_at)
@@ -271,9 +342,10 @@ def _happy_hare_slots(
     cfg: dict[str, Any],
     live: dict[str, Any] | None,
     namespace: str | None,
-    printer_id: str,
+    moonraker_key: str,
     first_position: int,
     observed_at: str,
+    deadline: float,
 ) -> list[Slot]:
     global _last_mmu_layout
     mmu = (live or {}).get("mmu")
@@ -283,7 +355,7 @@ def _happy_hare_slots(
             cached = _last_mmu_layout
         # The websocket active_spools map also contains IDs from external
         # catalogues. Only reuse IDs from an earlier scoped inventory read.
-        last_known = _cached_unavailable_slots(cached, printer_id, namespace)
+        last_known = _cached_unavailable_slots(cached, moonraker_key, namespace)
         if last_known is not None:
             return last_known
         return [
@@ -291,13 +363,14 @@ def _happy_hare_slots(
             for gate in range(configured_count)
         ] if type(configured_count) is int and 1 <= configured_count <= _MAX_SLOTS else []
 
-    reported_url = get_spoolman_server(cfg["moonraker_url"], timeout=_READ_TIMEOUT) if namespace else None
+    timeout = _timeout_left(deadline) if namespace else 0.0
+    reported_url = get_spoolman_server(cfg["moonraker_url"], timeout=timeout) if timeout > 0 else None
     scope = namespace if namespace and _spoolman_namespace(reported_url) == namespace else None
     count = mmu.get("num_gates", configured_count)
     if type(count) is not int or not 1 <= count <= _MAX_SLOTS:
         with app_state.state_lock:
             _last_mmu_layout = _invalidate_changed_scope(
-                _last_mmu_layout, printer_id, scope, observed_at,
+                _last_mmu_layout, moonraker_key, scope, observed_at,
             )
         return []
     active = mmu.get("active_filament")
@@ -334,15 +407,16 @@ def _happy_hare_slots(
             state = "last_known"
         else:
             state = "unknown"
+        show_metadata = state in ("loaded", "last_known")
         slots.append(Slot(
             name, name, first_position + gate, "happy_hare_gate", state,
             verified_loaded=loaded, spool_id=assigned, observed_at=observed_at,
-            color_hex=_color(_gate_value(mmu, "gate_color", gate)) if state in ("loaded", "last_known") else None,
-            material=_text(_gate_value(mmu, "gate_material", gate)),
+            color_hex=_color(_gate_value(mmu, "gate_color", gate)) if show_metadata else None,
+            material=_text(_gate_value(mmu, "gate_material", gate)) if show_metadata else None,
         ))
     with app_state.state_lock:
         if _last_mmu_layout is None or observed_at >= _last_mmu_layout.observed_at:
-            _last_mmu_layout = CachedSlotLayout(printer_id, scope, observed_at, tuple(slots))
+            _last_mmu_layout = CachedSlotLayout(moonraker_key, scope, observed_at, tuple(slots))
     return slots
 
 
@@ -355,7 +429,7 @@ def _valid_layout(slots: list[Slot]) -> bool:
     )
 
 
-def printer_snapshot() -> dict[str, Any]:
+def _build_snapshot(deadline: float) -> dict[str, Any]:
     """Read Moonraker telemetry without changing assignments or touching Spoolman."""
     global _last_afc_layout
     with app_state.state_lock:
@@ -366,7 +440,7 @@ def printer_snapshot() -> dict[str, Any]:
              (app_state.pending_spool_toolhead or {}).copy()),
         )
     moonraker = cfg.get("moonraker_url", "")
-    printer_id = "klipper:" + hashlib.sha256(moonraker.encode()).hexdigest()[:16]
+    moonraker_key = hashlib.sha256(moonraker.encode()).hexdigest()[:16]
     name = cfg.get("rest_api", {}).get("printer_name", "Klipper printer")
     namespace = _spoolman_namespace(cfg.get("spoolman_url"))
     observed_at = datetime.now(timezone.utc).isoformat()
@@ -382,14 +456,17 @@ def printer_snapshot() -> dict[str, Any]:
         query += "&mmu"
     if use_afc:
         query += "&configfile=settings"
-    live = query_objects(moonraker, query, timeout=_READ_TIMEOUT, context="printer inventory")
+    live = query_objects(
+        moonraker, query, timeout=_timeout_left(deadline), context="printer inventory", quiet=True,
+    )
     webhook = live.get("webhooks") if isinstance(live, dict) else None
     if not isinstance(webhook, dict) or webhook.get("state") != _PHASE_READY:
         live = None
-    slots = _tool_slots(cfg, tools, live, namespace, printer_id, observed_at)
+    slots = _tool_slots(cfg, tools, live, namespace, moonraker_key, observed_at, deadline)
     if use_afc:
         first = slots[-1].position + 1 if slots else 1
-        data = _fetch_afc_status(timeout=_READ_TIMEOUT) if live is not None else None
+        timeout = _timeout_left(deadline) if live is not None else 0.0
+        data = _fetch_afc_status(timeout=timeout, quiet=True) if timeout > 0 else None
         configfile = (live or {}).get("configfile")
         settings = configfile.get("settings") if isinstance(configfile, dict) else None
         afc_data = _extract_afc_data(data) if isinstance(data, dict) else None
@@ -403,16 +480,16 @@ def printer_snapshot() -> dict[str, Any]:
         with app_state.state_lock:
             if afc is not None and _valid_layout(afc):
                 if _last_afc_layout is None or observed_at >= _last_afc_layout.observed_at:
-                    _last_afc_layout = CachedSlotLayout(printer_id, scope, observed_at, tuple(afc))
+                    _last_afc_layout = CachedSlotLayout(moonraker_key, scope, observed_at, tuple(afc))
             else:
                 # When AFC responds, its report can rule out the cached scope
                 # even if its lane data are malformed.
                 if afc_data is not None:
                     _last_afc_layout = _invalidate_changed_scope(
-                        _last_afc_layout, printer_id, scope, observed_at,
+                        _last_afc_layout, moonraker_key, scope, observed_at,
                     )
                 fallback_scope = scope if afc_data is not None else namespace
-                afc = _cached_unavailable_slots(_last_afc_layout, printer_id, fallback_scope)
+                afc = _cached_unavailable_slots(_last_afc_layout, moonraker_key, fallback_scope)
                 if afc is None:
                     afc = [
                         Slot(lane, lane, first + index, "afc_lane", "unavailable")
@@ -421,7 +498,7 @@ def printer_snapshot() -> dict[str, Any]:
         slots.extend(afc)
     if use_happy_hare:
         first = slots[-1].position + 1 if slots else 1
-        slots.extend(_happy_hare_slots(cfg, live, namespace, printer_id, first, observed_at))
+        slots.extend(_happy_hare_slots(cfg, live, namespace, moonraker_key, first, observed_at, deadline))
     if not _valid_layout(slots):
         slots = []
     status = "unavailable" if live is None else "partial"
@@ -429,7 +506,7 @@ def printer_snapshot() -> dict[str, Any]:
         status = "ready"
     return {
         "schema_version": 1,
-        "printer": {"id": printer_id, "name": name, "type": "klipper"},
+        "printer": {"id": _installation_id(), "name": name, "type": "klipper"},
         "status": status,
         "observed_at": observed_at,
         "spoolman_namespace": namespace,
@@ -439,3 +516,13 @@ def printer_snapshot() -> dict[str, Any]:
             for kind, value in pending if value
         ],
     }
+
+
+def printer_snapshot() -> dict[str, Any]:
+    """Return the inventory snapshot, shared between requests for a short time."""
+    global _snapshot_cache
+    with _snapshot_lock:
+        if _snapshot_cache is None or _now() - _snapshot_cache[0] >= _SNAPSHOT_TTL:
+            snapshot = _build_snapshot(_now() + _REQUEST_BUDGET)
+            _snapshot_cache = (_now(), snapshot)
+        return copy.deepcopy(_snapshot_cache[1])

@@ -80,6 +80,23 @@ class TestQueryObjects(unittest.TestCase):
     def test_returns_none_when_no_url(self):
         self.assertIsNone(query_objects("", "mmu"))
 
+    @patch("moonraker_client.requests.get")
+    def test_timeout_log_level_follows_quiet(self, mock_get):
+        mock_get.side_effect = requests.Timeout()
+        with self.assertLogs("moonraker_client", level="DEBUG") as logs:
+            self.assertIsNone(query_objects(BASE, "mmu"))
+            self.assertIsNone(query_objects(BASE, "mmu", quiet=True))
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "DEBUG"])
+
+    @patch("moonraker_client.requests.get")
+    def test_error_log_level_follows_quiet(self, mock_get):
+        mock_get.side_effect = requests.HTTPError("503")
+        with self.assertLogs("moonraker_client", level="DEBUG") as logs:
+            self.assertIsNone(query_objects(BASE, "mmu"))
+            self.assertIsNone(query_objects(BASE, "mmu", quiet=True))
+        self.assertEqual([r.levelname for r in logs.records], ["ERROR", "DEBUG"])
+        self.assertTrue(all(r.exc_info for r in logs.records))
+
 
 class TestListObjects(unittest.TestCase):
 
@@ -131,6 +148,25 @@ class TestGetActiveSpoolId(unittest.TestCase):
 
     def test_no_url_is_fetch_error(self):
         self.assertIs(get_active_spool_id(""), FETCH_ERROR)
+
+    @patch("moonraker_client.requests.get")
+    def test_timeout_log_level_follows_quiet(self, mock_get):
+        mock_get.side_effect = requests.Timeout()
+        with self.assertLogs("moonraker_client", level="DEBUG") as logs:
+            self.assertIs(get_active_spool_id(BASE), FETCH_ERROR)
+            self.assertIs(get_active_spool_id(BASE, quiet=True), FETCH_ERROR)
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING", "DEBUG"])
+
+    @patch("moonraker_client.requests.get")
+    def test_non_404_http_error_log_level_follows_quiet(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 503
+        mock_get.side_effect = requests.HTTPError("503", response=resp)
+        with self.assertLogs("moonraker_client", level="DEBUG") as logs:
+            self.assertIs(get_active_spool_id(BASE), FETCH_ERROR)
+            self.assertIs(get_active_spool_id(BASE, quiet=True), FETCH_ERROR)
+        self.assertEqual([r.levelname for r in logs.records], ["ERROR", "DEBUG"])
+        self.assertTrue(all(r.exc_info for r in logs.records))
 
 
 class TestSetActiveSpoolId(unittest.TestCase):
