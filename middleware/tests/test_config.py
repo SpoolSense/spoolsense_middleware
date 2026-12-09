@@ -501,6 +501,13 @@ class TestMobileToolheadAction(unittest.TestCase):
     def test_staging_action_needs_no_toolhead(self):
         _validate_mobile({"scanners": {}, "mobile": {"enabled": True, "action": "toolhead_stage"}})
 
+    def test_disabled_mobile_still_validates_the_toolhead(self):
+        # The tool name is checked even when mobile.enabled is false.
+        with self.assertRaises(SystemExit):
+            _validate_mobile({"scanners": {}, "mobile": {"enabled": False, "action": "toolhead", "toolhead": 0}})
+        cfg = {"scanners": {}, "mobile": {"enabled": False, "action": "toolhead", "toolhead": "T0"}}
+        _validate_mobile(cfg)
+        self.assertEqual(cfg["mobile"]["toolhead"], "T0")
 
 
 class TestGateDerivationEndToEnd(unittest.TestCase):

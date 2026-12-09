@@ -548,6 +548,23 @@ class TestFetchAfcStatus(unittest.TestCase):
                 assert _fetch_afc_status(quiet=True) is None
             assert [r.levelname for r in logs.records] == ["WARNING", "DEBUG"]
 
+    @patch("requests.get")
+    def test_non_404_http_error_and_unexpected_log_levels(self, mock_get):
+        import requests as req
+        unavailable = MagicMock()
+        unavailable.status_code = 503
+        for failure in (
+            {"side_effect": req.HTTPError("503", response=unavailable)},
+            {"side_effect": ValueError("bad json")},
+        ):
+            mock_get.configure_mock(side_effect=None, return_value=None)
+            mock_get.configure_mock(**failure)
+            with self.assertLogs("afc_status", level="DEBUG") as logs:
+                assert _fetch_afc_status() is None
+                assert _fetch_afc_status(quiet=True) is None
+            assert [r.levelname for r in logs.records] == ["ERROR", "DEBUG"]
+            assert all(r.exc_info for r in logs.records)
+
 
 if __name__ == "__main__":
     unittest.main()

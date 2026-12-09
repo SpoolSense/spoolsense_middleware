@@ -157,6 +157,17 @@ class TestGetActiveSpoolId(unittest.TestCase):
             self.assertIs(get_active_spool_id(BASE, quiet=True), FETCH_ERROR)
         self.assertEqual([r.levelname for r in logs.records], ["WARNING", "DEBUG"])
 
+    @patch("moonraker_client.requests.get")
+    def test_non_404_http_error_log_level_follows_quiet(self, mock_get):
+        resp = MagicMock()
+        resp.status_code = 503
+        mock_get.side_effect = requests.HTTPError("503", response=resp)
+        with self.assertLogs("moonraker_client", level="DEBUG") as logs:
+            self.assertIs(get_active_spool_id(BASE), FETCH_ERROR)
+            self.assertIs(get_active_spool_id(BASE, quiet=True), FETCH_ERROR)
+        self.assertEqual([r.levelname for r in logs.records], ["ERROR", "DEBUG"])
+        self.assertTrue(all(r.exc_info for r in logs.records))
+
 
 class TestSetActiveSpoolId(unittest.TestCase):
 

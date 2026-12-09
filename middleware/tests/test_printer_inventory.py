@@ -623,6 +623,58 @@ def test_spoolman_disabled_reports_layout_without_spool_ids(
     assert result["slots"][1]["material"] == "PLA"
 
 
+def test_afc_loaded_lane_gates_material_by_state_not_by_color(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # "material is hidden wherever color_hex is hidden" is the state rule:
+    # a loaded lane keeps whichever of the two the provider reports.
+    printer["scanners"] = {"fixture-reader": {"action": "afc_stage"}}
+    lanes = {
+        "system": {"spoolman": "https://spoolman.invalid"},
+        "unit": {
+            "no_color": {"lane": 1, "spool_id": 11, "load": True, "prep": True, "material": "PLA"},
+            "no_material": {"lane": 2, "spool_id": 12, "load": True, "prep": True, "color": "112233"},
+        },
+    }
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value={
+        "webhooks": {"state": "ready"},
+        "configfile": {"settings": {
+            "afc_lane no_color": {"load": "fixture-pin"},
+            "afc_lane no_material": {"load": "fixture-pin"},
+        }},
+    }))
+    monkeypatch.setattr(printer_inventory, "_fetch_afc_status", Mock(return_value={"status:": {"AFC": lanes}}))
+    slots = printer_inventory.printer_snapshot()["slots"]
+    assert [(s["id"], s["state"], s["color_hex"], s["material"], s["verified_loaded"]) for s in slots] == [
+        ("no_color", "loaded", None, "PLA", True),
+        ("no_material", "loaded", "#112233", None, True),
+    ]
+
+
+def test_unwritable_state_directory_warns_once_across_requests(
+    printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Spec: unwritable state dir -> HTTP 200, same ID on both requests, one
+    # WARNING. The memo short-circuits the second attempt, so only the first
+    # request logs.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    monkeypatch.setattr(app_state, "PRINTER_ID_FILE", str(blocker / "printer_id.json"))
+    monkeypatch.setattr(printer_inventory, "query_objects", Mock(return_value=None))
+    caplog.set_level(logging.DEBUG)
+    with TestClient(inventory_app) as client:
+        first = client.get("/api/printers")
+        second = client.get("/api/printers")
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.json()["printer"]["id"] == second.json()["printer"]["id"]
+    warnings = [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING and record.name == "printer_inventory"
+    ]
+    assert len(warnings) == 1
+    assert "could not save" in warnings[0].getMessage()
+
+
 def test_snapshot_is_shared_for_the_cache_window(
     printer: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
