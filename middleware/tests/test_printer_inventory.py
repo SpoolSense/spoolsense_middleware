@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -74,11 +75,20 @@ def test_independent_rest_settings_and_port_validation() -> None:
         "enabled": True, "port": 8120, "printer_name": "My printer", "single_toolhead": True,
     }
     for settings in (
-        None, {"enabled": "yes"}, {"port": True}, {"port": 0}, {"printer_name": ""},
+        "yes", [], {"enabled": "yes"}, {"port": True}, {"port": 0}, {"printer_name": ""},
         {"single_toolhead": "true"},
     ):
         with pytest.raises(SystemExit):
             _validate_rest_api({"rest_api": settings})
+
+
+def test_empty_rest_api_heading_gets_defaults() -> None:
+    cfg = yaml.safe_load("rest_api:\n  # enabled: true\n")
+    assert cfg == {"rest_api": None}
+    _validate_rest_api(cfg)
+    assert cfg == {"rest_api": {
+        "enabled": False, "port": 5001, "printer_name": "Klipper printer", "single_toolhead": False,
+    }}
 
 
 def test_afc_load_verification_keeps_physical_order_and_pending_intact(

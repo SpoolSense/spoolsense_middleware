@@ -470,6 +470,38 @@ class TestMobileHappyHareAction(unittest.TestCase):
             _validate_mobile(self._cfg(toolheads=["T0", "T1"]))
 
 
+class TestMobileToolheadAction(unittest.TestCase):
+    """mobile.action toolhead needs a tool name the inventory can parse."""
+
+    def _cfg(self, **mobile):
+        return {"scanners": {}, "mobile": {"enabled": True, "action": "toolhead", **mobile}}
+
+    def test_tool_names_accepted(self):
+        for name in ("T0", "t3", "T1234"):
+            cfg = self._cfg(toolhead=name)
+            _validate_mobile(cfg)
+            self.assertEqual(cfg["mobile"]["toolhead"], name)
+
+    def test_missing_or_empty_rejected(self):
+        for cfg in (self._cfg(), self._cfg(toolhead=None), self._cfg(toolhead="")):
+            with self.assertLogs("config", level="ERROR") as logs, self.assertRaises(SystemExit):
+                _validate_mobile(cfg)
+            self.assertIn("requires a 'toolhead' field", logs.output[0])
+
+    def test_non_string_or_unparseable_rejected(self):
+        for bad in (0, 1, [0], True, "0", "T", "T12345", "T0 ", "lane1"):
+            with self.assertRaises(SystemExit, msg=f"accepted {bad!r}"):
+                _validate_mobile(self._cfg(toolhead=bad))
+
+    def test_zero_reports_the_type_problem(self):
+        with self.assertLogs("config", level="ERROR") as logs, self.assertRaises(SystemExit):
+            _validate_mobile(self._cfg(toolhead=0))
+        self.assertIn("mobile.toolhead must be a tool name", logs.output[0])
+
+    def test_staging_action_needs_no_toolhead(self):
+        _validate_mobile({"scanners": {}, "mobile": {"enabled": True, "action": "toolhead_stage"}})
+
+
 
 class TestGateDerivationEndToEnd(unittest.TestCase):
     """load_config derives G0..G{n-1} for HH-mobile configs — the linchpin
