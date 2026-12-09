@@ -38,7 +38,7 @@ can complete successfully while printer state is unavailable.
 {
   "schema_version": 1,
   "printer": {
-    "id": "klipper:0123456789abcdef",
+    "id": "0f8b2c4e-5d6a-4b7c-8e9f-0a1b2c3d4e5f",
     "name": "Workshop Klipper",
     "type": "klipper"
   },
@@ -77,8 +77,10 @@ can complete successfully while printer state is unavailable.
 }
 ```
 
-- `printer.id` is derived from the installation's configured Moonraker URL.
-  It stays the same across middleware restarts with that configuration.
+- `printer.id` is a random UUID created on the first inventory read and saved
+  in `~/SpoolSense/printer_id.json`. It stays the same across restarts and
+  Moonraker URL or network changes. Deleting the file creates a new ID. Treat
+  it as an opaque string.
 - `status` is `ready` when all returned positions have known occupancy,
   `partial` when some positions are unverified or discovery is incomplete,
   or `unavailable` when Klipper does not report ready.
@@ -87,13 +89,19 @@ can complete successfully while printer state is unavailable.
   AFC units follow provider order, and lane indexes preserve gaps within each
   unit. Older AFC reports without lane indexes supply configured lane order.
   On mixed configurations, tool positions precede AFC lanes and gates.
+- Slot `kind` is `toolhead`, `afc_lane` or `happy_hare_gate`. Staged `kind` is
+  `afc_stage`, `toolhead_stage` or `happy_hare_stage`; the two sets do not
+  overlap.
 - `state` is `loaded`, `empty`, `unknown`, `last_known` or `unavailable`.
   `loaded` describes filament presence. `verified_loaded` also requires a
   Spoolman assignment tied to that live report. Resolve the ID in the matching
   catalogue before using it to identify a filament measurement.
 - `observed_at` uses the middleware clock in UTC. A slot timestamp may be
   `null` when only in-memory tracking is available. `color_hex` and
-  `material` are optional provider metadata. They do not contain optical TD.
+  `material` are optional provider metadata and are reported together: AFC
+  lanes include them only while `loaded`, Happy Hare gates while `loaded` or
+  `last_known`. Both are `null` otherwise, including during an outage. They do
+  not contain optical TD.
 - `staged` holds unassigned candidates separately from physical slots. A
   pending scan can coexist with an older loaded spool.
 - During a Moonraker outage, cached or configured layout entries keep their

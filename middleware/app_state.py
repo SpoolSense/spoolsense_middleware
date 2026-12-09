@@ -122,3 +122,7 @@ DEDUCTIONS_FILE: str = os.path.expanduser("~/SpoolSense/deductions.json")
 # INDX); losing the baseline on every service restart silently broke
 # deduction until the next rescan.
 TRACKING_FILE: str = os.path.expanduser("~/SpoolSense/tracking.json")
+
+# Printer identity for the inventory API, created once per installation so it
+# survives Moonraker URL and network changes.
+PRINTER_ID_FILE: str = os.path.expanduser("~/SpoolSense/printer_id.json")
