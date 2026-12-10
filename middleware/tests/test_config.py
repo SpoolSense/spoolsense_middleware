@@ -721,6 +721,16 @@ class TestMergeUrlLogin(unittest.TestCase):
         self.assertEqual(merge_url_login("https://example_user:@spoolman.example", None),
                          "https://example_user:@spoolman.example")
 
+    def test_username_only_login_is_written_without_the_colon(self):
+        # A submitted user@ URL must not gain a colon: that would turn it into
+        # Basic auth with an empty password.
+        submitted = "https://placeholder_user@spoolman.example"
+        self.assertEqual(merge_url_login(submitted, None), submitted)
+
+    def test_stored_username_only_login_keeps_no_colon(self):
+        stored = "https://placeholder_user@spoolman.example"
+        self.assertEqual(merge_url_login(_CLEAN, stored), stored)
+
     def test_empty_userinfo_keeps_the_stored_login(self):
         # https://@host splits to no login, so the same-origin keep rule applies
         self.assertEqual(merge_url_login("https://@spoolman.example", _STORED_URL),

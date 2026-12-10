@@ -1050,6 +1050,18 @@ class TestSaveConfigUrlLogins(unittest.TestCase):
         self.assertEqual(saved["moonraker_url"],
                          "http://example_user:@moonraker.example:7125")
 
+    def test_stored_username_only_login_keeps_no_colon(self) -> None:
+        # user@ stays without the colon on an ordinary panel save, so the
+        # request behaviour of a username-only Moonraker URL is unchanged.
+        resp, saved, _ = self._save(
+            {"moonraker_url": "http://placeholder_user@moonraker.example:7125"},
+            moonraker_url="http://moonraker.example:7125",
+        )
+        self.assertTrue(resp.json()["success"])
+        assert saved is not None
+        self.assertEqual(saved["moonraker_url"],
+                         "http://placeholder_user@moonraker.example:7125")
+
     def test_new_host_without_a_login_drops_the_stored_one(self) -> None:
         for spoolman_url in ("https://other.example", "http://spoolman.example",
                              "https://spoolman.example:8443", ""):

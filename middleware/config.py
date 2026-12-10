@@ -239,6 +239,36 @@ def has_happy_hare_scanners(config: dict) -> bool:
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 
 
+def _split_url_credentials(url: str) -> tuple[str, tuple[str, str] | None, bool]:
+    """
+    Split a user:pass@ login off an http(s) URL.
+
+    Returns (clean_url, (user, password), had_colon), or (url, None, False)
+    unchanged when there is no login. User and password are percent-decoded,
+    matching what requests reads from a URL. had_colon is False for user@ and
+    True for user:@, which read differently. Raises ValueError with a message
+    that never contains any part of the URL.
+    """
+    if "@" not in url:
+        return url, None, False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        # urlsplit can quote the netloc, login included, in its own message
+        raise ValueError("is not a valid URL") from None
+    if parts.scheme not in _DEFAULT_PORTS:
+        raise ValueError("has a login but does not start with http:// or https://")
+    if "@" not in parts.netloc:
+        return url, None, False
+    if not parts.hostname:
+        raise ValueError("has a login but no host")
+    userinfo, _, hostport = parts.netloc.rpartition("@")
+    user, colon, password = userinfo.partition(":")
+    auth = (unquote(user), unquote(password))
+    clean_url = urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
+    return clean_url, (auth if any(auth) else None), bool(colon)
+
+
 def split_url_credentials(url: str) -> tuple[str, tuple[str, str] | None]:
     """
     Split a user:pass@ login off an http(s) URL.
@@ -248,24 +278,8 @@ def split_url_credentials(url: str) -> tuple[str, tuple[str, str] | None]:
     reads from a URL. Raises ValueError with a message that never contains
     any part of the URL.
     """
-    if "@" not in url:
-        return url, None
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        # urlsplit can quote the netloc, login included, in its own message
-        raise ValueError("is not a valid URL") from None
-    if parts.scheme not in _DEFAULT_PORTS:
-        raise ValueError("has a login but does not start with http:// or https://")
-    if "@" not in parts.netloc:
-        return url, None
-    if not parts.hostname:
-        raise ValueError("has a login but no host")
-    userinfo, _, hostport = parts.netloc.rpartition("@")
-    user, _, password = userinfo.partition(":")
-    auth = (unquote(user), unquote(password))
-    clean_url = urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
-    return clean_url, (auth if any(auth) else None)
+    clean_url, auth, _ = _split_url_credentials(url)
+    return clean_url, auth
 
 
 def url_without_login(url: Any) -> Any:
@@ -278,12 +292,16 @@ def url_without_login(url: Any) -> Any:
         return "(invalid URL)"
 
 
-def _with_url_login(clean_url: str, auth: tuple[str, str]) -> str:
-    """Put a login back into a clean http(s) URL, percent-encoded."""
+def _with_url_login(clean_url: str, auth: tuple[str, str], with_colon: bool) -> str:
+    """Put a login back into a clean http(s) URL, percent-encoded.
+
+    with_colon comes from the split: user:@ keeps its colon (Basic auth with an
+    empty password), while user@ stays without one (no Authorization header).
+    """
     user, password = auth
-    # The colon stays even with an empty password: requests reads user:@ as
-    # Basic auth with "", while user@ sends no Authorization header.
-    userinfo = quote(user, safe="") + ":" + quote(password, safe="")
+    userinfo = quote(user, safe="")
+    if with_colon:
+        userinfo += ":" + quote(password, safe="")
     parts = urlsplit(clean_url)
     return urlunsplit((parts.scheme, f"{userinfo}@{parts.netloc}",
                        parts.path, parts.query, parts.fragment))
@@ -307,21 +325,22 @@ def merge_url_login(new_url: str, stored_url: object) -> str:
 
     A login in new_url is stored. Without one, the stored login is kept when
     scheme, host and port are unchanged, and dropped otherwise. The login is
-    written inside the URL, percent-encoded. Raises ValueError like
-    split_url_credentials when new_url is malformed.
+    written inside the URL, percent-encoded, with a colon only when it came
+    from a user:password@ form, so a user-only URL is left as it was. Raises
+    ValueError like split_url_credentials when new_url is malformed.
     """
-    new_clean, new_auth = split_url_credentials(new_url)
+    new_clean, new_auth, new_colon = _split_url_credentials(new_url)
     if new_auth:
-        return _with_url_login(new_clean, new_auth)
+        return _with_url_login(new_clean, new_auth, new_colon)
     if not isinstance(stored_url, str):
         return new_clean
     try:
-        stored_clean, stored_auth = split_url_credentials(stored_url)
+        stored_clean, stored_auth, stored_colon = _split_url_credentials(stored_url)
     except ValueError:
         return new_clean
     origin = _url_origin(new_clean)
     if stored_auth and origin is not None and origin == _url_origin(stored_clean):
-        return _with_url_login(new_clean, stored_auth)
+        return _with_url_login(new_clean, stored_auth, stored_colon)
     return new_clean
 
 
