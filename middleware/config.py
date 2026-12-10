@@ -11,6 +11,8 @@ import logging
 import os
 import re
 import sys
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import yaml
 
@@ -234,6 +236,114 @@ def has_happy_hare_scanners(config: dict) -> bool:
     )
 
 
+_DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+
+
+def _split_url_credentials(url: str) -> tuple[str, tuple[str, str] | None, bool]:
+    """
+    Split a user:pass@ login off an http(s) URL.
+
+    Returns (clean_url, (user, password), had_colon), or (url, None, False)
+    unchanged when there is no login. User and password are percent-decoded,
+    matching what requests reads from a URL. had_colon is False for user@ and
+    True for user:@, which read differently. Raises ValueError with a message
+    that never contains any part of the URL.
+    """
+    if "@" not in url:
+        return url, None, False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        # urlsplit can quote the netloc, login included, in its own message
+        raise ValueError("is not a valid URL") from None
+    if parts.scheme not in _DEFAULT_PORTS:
+        raise ValueError("has a login but does not start with http:// or https://")
+    if "@" not in parts.netloc:
+        return url, None, False
+    if not parts.hostname:
+        raise ValueError("has a login but no host")
+    userinfo, _, hostport = parts.netloc.rpartition("@")
+    user, colon, password = userinfo.partition(":")
+    auth = (unquote(user), unquote(password))
+    clean_url = urlunsplit((parts.scheme, hostport, parts.path, parts.query, parts.fragment))
+    return clean_url, (auth if any(auth) else None), bool(colon)
+
+
+def split_url_credentials(url: str) -> tuple[str, tuple[str, str] | None]:
+    """
+    Split a user:pass@ login off an http(s) URL.
+
+    Returns (clean_url, (user, password)), or (url, None) unchanged when there
+    is no login. User and password are percent-decoded, matching what requests
+    reads from a URL. Raises ValueError with a message that never contains
+    any part of the URL.
+    """
+    clean_url, auth, _ = _split_url_credentials(url)
+    return clean_url, auth
+
+
+def url_without_login(url: Any) -> Any:
+    """URL with any user:pass@ login removed, for logs and API responses."""
+    if not isinstance(url, str):
+        return url
+    try:
+        return split_url_credentials(url)[0]
+    except ValueError:
+        return "(invalid URL)"
+
+
+def _with_url_login(clean_url: str, auth: tuple[str, str], with_colon: bool) -> str:
+    """Put a login back into a clean http(s) URL, percent-encoded.
+
+    with_colon comes from the split: user:@ keeps its colon (Basic auth with an
+    empty password), while user@ stays without one (no Authorization header).
+    """
+    user, password = auth
+    userinfo = quote(user, safe="")
+    if with_colon:
+        userinfo += ":" + quote(password, safe="")
+    parts = urlsplit(clean_url)
+    return urlunsplit((parts.scheme, f"{userinfo}@{parts.netloc}",
+                       parts.path, parts.query, parts.fragment))
+
+
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """(scheme, host, port) of an http(s) URL with the default port filled in."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname:
+        return None
+    return parts.scheme, parts.hostname, port or _DEFAULT_PORTS[parts.scheme]
+
+
+def merge_url_login(new_url: str, stored_url: object) -> str:
+    """
+    URL to write to config.yaml when new_url replaces stored_url.
+
+    A login in new_url is stored. Without one, the stored login is kept when
+    scheme, host and port are unchanged, and dropped otherwise. The login is
+    written inside the URL, percent-encoded, with a colon only when it came
+    from a user:password@ form, so a user-only URL is left as it was. Raises
+    ValueError like split_url_credentials when new_url is malformed.
+    """
+    new_clean, new_auth, new_colon = _split_url_credentials(new_url)
+    if new_auth:
+        return _with_url_login(new_clean, new_auth, new_colon)
+    if not isinstance(stored_url, str):
+        return new_clean
+    try:
+        stored_clean, stored_auth, stored_colon = _split_url_credentials(stored_url)
+    except ValueError:
+        return new_clean
+    origin = _url_origin(new_clean)
+    if stored_auth and origin is not None and origin == _url_origin(stored_clean):
+        return _with_url_login(new_clean, stored_auth, stored_colon)
+    return new_clean
+
+
 def load_config() -> dict:
     """Load and validate configuration from ~/SpoolSense/config.yaml."""
     if not os.path.exists(CONFIG_PATH):
@@ -264,9 +374,19 @@ def load_config() -> dict:
     if missing:
         _config_error("Missing required values in %s: %s", CONFIG_PATH, ", ".join(missing))
 
-    # spoolman_url is optional — missing means tag-only mode
+    # spoolman_url is optional — missing means tag-only mode. A user:pass@
+    # login is split off here so the password never sits in a URL string.
+    config["_spoolman_auth"] = None
     if config["spoolman_url"]:
-        config["spoolman_url"] = config["spoolman_url"].rstrip("/")
+        try:
+            clean_url, auth = split_url_credentials(config["spoolman_url"])
+        except ValueError as e:
+            _config_error(
+                "spoolman_url %s. Write it as https://user:password@host and "
+                "percent-encode special characters in the login.", e,
+            )
+        config["spoolman_url"] = clean_url.rstrip("/")
+        config["_spoolman_auth"] = auth
     else:
         logger.warning(
             "spoolman_url not set — running in tag-only mode. "

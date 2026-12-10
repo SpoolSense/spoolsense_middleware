@@ -97,7 +97,7 @@ class MoonrakerWebsocket:
             daemon=True,
         )
         self._thread.start()
-        logger.info(f"MoonrakerWebsocket: started ({self._url})")
+        logger.info("MoonrakerWebsocket: started")
 
     def stop(self) -> None:
         """Stop the websocket connection and thread."""

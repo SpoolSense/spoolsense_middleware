@@ -918,5 +918,203 @@ class TestSaveConfigKeepsMqttLogin(unittest.TestCase):
             os.unlink(tmp)
 
 
+_SPOOLMAN_LOGIN = ("example_user", "example_password")
+_SPOOLMAN_WITH_LOGIN = "https://example_user:example_password@spoolman.example"
+_MOONRAKER_WITH_LOGIN = "http://example_user:example_password@moonraker.example:7125"
+
+
+def _get_full_config():
+    stub = types.ModuleType("spoolsense")
+    stub.__version__ = "0.0.0-test"
+    with patch.dict(sys.modules, {"spoolsense": stub}):
+        return client.get("/api/full-config")
+
+
+class TestUrlLoginsHidden(unittest.TestCase):
+    """URL logins never leave through the REST API (#127)."""
+
+    def setUp(self) -> None:
+        _reset_app_state()
+
+    def test_config_returns_the_clean_spoolman_url(self) -> None:
+        app_state.cfg["spoolman_url"] = "https://spoolman.example"
+        app_state.cfg["_spoolman_auth"] = _SPOOLMAN_LOGIN
+        resp = client.get("/api/config")
+        self.assertEqual(resp.json()["spoolman_url"], "https://spoolman.example")
+        self.assertNotIn("example_password", resp.text)
+        self.assertNotIn("_spoolman_auth", resp.text)
+
+    def test_config_cleans_a_login_left_in_the_url(self) -> None:
+        app_state.cfg["spoolman_url"] = _SPOOLMAN_WITH_LOGIN
+        resp = client.get("/api/config")
+        self.assertEqual(resp.json()["spoolman_url"], "https://spoolman.example")
+        self.assertNotIn("example_password", resp.text)
+
+    def test_config_tag_only_value_is_unchanged(self) -> None:
+        app_state.cfg["spoolman_url"] = None
+        self.assertIsNone(client.get("/api/config").json()["spoolman_url"])
+
+    def test_full_config_hides_the_spoolman_login(self) -> None:
+        app_state.cfg["spoolman_url"] = "https://spoolman.example"
+        app_state.cfg["_spoolman_auth"] = _SPOOLMAN_LOGIN
+        resp = _get_full_config()
+        body = resp.json()
+        self.assertEqual(body["spoolman_url"], "https://spoolman.example")
+        self.assertIs(body["spoolman_has_auth"], True)
+        self.assertNotIn("_spoolman_auth", body)
+        self.assertNotIn("example_password", resp.text)
+        self.assertNotIn("example_user", resp.text)
+        self.assertEqual(app_state.cfg["_spoolman_auth"], _SPOOLMAN_LOGIN)
+
+    def test_full_config_without_a_login(self) -> None:
+        body = _get_full_config().json()
+        self.assertEqual(body["spoolman_url"], "http://spoolman:7912")
+        self.assertIs(body["spoolman_has_auth"], False)
+
+    def test_full_config_hides_the_moonraker_login(self) -> None:
+        app_state.cfg["moonraker_url"] = _MOONRAKER_WITH_LOGIN
+        resp = _get_full_config()
+        self.assertEqual(resp.json()["moonraker_url"], "http://moonraker.example:7125")
+        self.assertNotIn("example_password", resp.text)
+        self.assertEqual(app_state.cfg["moonraker_url"], _MOONRAKER_WITH_LOGIN)
+
+    def test_helper_cleans_a_login_left_in_the_spoolman_url(self) -> None:
+        out = _redacted_full_config({"spoolman_url": _SPOOLMAN_WITH_LOGIN})
+        self.assertEqual(out["spoolman_url"], "https://spoolman.example")
+
+    def test_helper_tag_only_and_stale_flag(self) -> None:
+        out = _redacted_full_config({"spoolman_url": None, "spoolman_has_auth": True})
+        self.assertIsNone(out["spoolman_url"])
+        self.assertIs(out["spoolman_has_auth"], False)
+        self.assertNotIn("moonraker_url", out)
+
+
+class TestSaveConfigUrlLogins(unittest.TestCase):
+    """Web panel save: store a new login, keep it for the same host, drop it
+    for a new one (#127)."""
+
+    def _save(self, stored: dict, **fields):
+        """POST over a stored config. Returns (response, dict written or None, restarted)."""
+        import tempfile
+        payload = {
+            "moonraker_url": "http://moonraker:7125",
+            "spoolman_url": "",
+            "mqtt": {"broker": "mqtt.example.local"},
+        }
+        payload.update(fields)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
+            f.write("moonraker_url: http://old:7125\n")
+            tmp = f.name
+        try:
+            # yaml may be stubbed at import time in this module, so drive the
+            # load/dump boundary directly instead of reading the file back.
+            with patch("rest_api.CONFIG_PATH", tmp), \
+                 patch("rest_api.yaml") as mock_yaml, \
+                 patch("rest_api.threading.Timer") as mock_timer, \
+                 patch("rest_api.subprocess.Popen") as mock_popen:
+                mock_yaml.safe_load.return_value = stored
+                resp = client.post("/api/save-config", json=payload)
+            saved = mock_yaml.dump.call_args[0][0] if mock_yaml.dump.called else None
+            return resp, saved, mock_timer.called or mock_popen.called
+        finally:
+            os.unlink(tmp)
+
+    def _stored(self) -> dict:
+        return {
+            "moonraker_url": _MOONRAKER_WITH_LOGIN,
+            "spoolman_url": _SPOOLMAN_WITH_LOGIN,
+            "mqtt": dict(_STORED_MQTT),
+        }
+
+    def test_same_host_without_a_login_keeps_the_stored_one(self) -> None:
+        resp, saved, restarted = self._save(
+            self._stored(),
+            spoolman_url="https://spoolman.example:443/",
+            moonraker_url="http://moonraker.example:7125",
+        )
+        self.assertTrue(resp.json()["success"])
+        self.assertTrue(restarted)
+        self.assertEqual(saved["spoolman_url"],
+                         "https://example_user:example_password@spoolman.example:443/")
+        self.assertEqual(saved["moonraker_url"], _MOONRAKER_WITH_LOGIN)
+
+    def test_stored_empty_password_keeps_the_colon(self) -> None:
+        # user:@ must survive a login-free save on the same host: dropping
+        # the colon turns it into user@ and silently disables Basic auth.
+        resp, saved, _ = self._save(
+            {"moonraker_url": "http://example_user:@moonraker.example:7125"},
+            moonraker_url="http://moonraker.example:7125",
+        )
+        self.assertTrue(resp.json()["success"])
+        assert saved is not None
+        self.assertEqual(saved["moonraker_url"],
+                         "http://example_user:@moonraker.example:7125")
+
+    def test_stored_username_only_login_keeps_no_colon(self) -> None:
+        # user@ stays without the colon on an ordinary panel save, so the
+        # request behaviour of a username-only Moonraker URL is unchanged.
+        resp, saved, _ = self._save(
+            {"moonraker_url": "http://placeholder_user@moonraker.example:7125"},
+            moonraker_url="http://moonraker.example:7125",
+        )
+        self.assertTrue(resp.json()["success"])
+        assert saved is not None
+        self.assertEqual(saved["moonraker_url"],
+                         "http://placeholder_user@moonraker.example:7125")
+
+    def test_new_host_without_a_login_drops_the_stored_one(self) -> None:
+        for spoolman_url in ("https://other.example", "http://spoolman.example",
+                             "https://spoolman.example:8443", ""):
+            with self.subTest(spoolman_url=spoolman_url):
+                resp, saved, _ = self._save(
+                    self._stored(), spoolman_url=spoolman_url,
+                    moonraker_url="http://other-printer.example:7125",
+                )
+                self.assertTrue(resp.json()["success"])
+                self.assertEqual(saved["spoolman_url"], spoolman_url)
+                self.assertEqual(saved["moonraker_url"], "http://other-printer.example:7125")
+
+    def test_url_with_a_login_stores_it(self) -> None:
+        resp, saved, _ = self._save(
+            self._stored(), spoolman_url="https://new_user:p%40w%3Ap%25ss@spoolman.example")
+        self.assertTrue(resp.json()["success"])
+        self.assertEqual(saved["spoolman_url"],
+                         "https://new_user:p%40w%3Ap%25ss@spoolman.example")
+
+    def test_kept_login_is_percent_encoded_and_reads_back(self) -> None:
+        from config import split_url_credentials
+        stored = self._stored()
+        stored["spoolman_url"] = "https://example_user:p%40ss%3Aw%25rd@spoolman.example"
+        resp, saved, _ = self._save(stored, spoolman_url="https://spoolman.example/")
+        self.assertTrue(resp.json()["success"])
+        self.assertEqual(saved["spoolman_url"],
+                         "https://example_user:p%40ss%3Aw%25rd@spoolman.example/")
+        self.assertEqual(split_url_credentials(saved["spoolman_url"]),
+                         ("https://spoolman.example/", ("example_user", "p@ss:w%rd")))
+
+    def test_config_without_a_stored_login_saves_the_url_as_sent(self) -> None:
+        resp, saved, _ = self._save(
+            {"moonraker_url": "http://old:7125"}, spoolman_url="http://spoolman:7912")
+        self.assertTrue(resp.json()["success"])
+        self.assertEqual(saved["spoolman_url"], "http://spoolman:7912")
+        self.assertEqual(saved["moonraker_url"], "http://moonraker:7125")
+
+    def test_malformed_login_url_is_refused_and_nothing_is_written(self) -> None:
+        cases = {
+            "spoolman_url": "example_user:example_password@spoolman.example",
+            "moonraker_url": "example_user:example_password@moonraker.example",
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                resp, saved, restarted = self._save(self._stored(), **{key: value})
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json(), {
+                    "success": False,
+                    "message": f"{key} has a login but does not start with http:// or https://",
+                })
+                self.assertIsNone(saved)
+                self.assertFalse(restarted)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app_state  # noqa: E402
 import moonraker_client  # noqa: E402
 import printer_inventory  # noqa: E402
-from config import _validate_rest_api  # noqa: E402
+from config import _validate_rest_api, split_url_credentials  # noqa: E402
 from rest_api import app, inventory_app  # noqa: E402
 
 
@@ -279,6 +279,16 @@ def test_separate_afc_catalogue_and_overlarge_layout_fail_closed(
     monkeypatch.setattr(printer_inventory, "_last_afc_layout", None)
     data["unit"] = {f"lane_{i}": {"lane": i, "load": True, "spool_id": i} for i in range(1, 67)}
     assert printer_inventory.printer_snapshot()["slots"] == []
+
+
+def test_spoolman_scope_is_the_same_with_and_without_the_login() -> None:
+    with_login = "https://fixture:placeholder@spoolman.invalid:443/"
+    clean, auth = split_url_credentials(with_login)
+    assert (clean, auth) == ("https://spoolman.invalid:443/", ("fixture", "placeholder"))
+    namespace = printer_inventory._spoolman_namespace(clean)
+    assert namespace is not None
+    assert namespace == printer_inventory._spoolman_namespace(with_login)
+    assert namespace == printer_inventory._spoolman_namespace("https://spoolman.invalid")
 
 
 def test_inventory_uses_read_endpoints_and_preserves_single_tool_assignment(

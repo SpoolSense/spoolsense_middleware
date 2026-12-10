@@ -563,5 +563,105 @@ class TestUpdateSpoolExtras(unittest.TestCase):
         assert client.update_spool_extras(42, {"x": 1}) is False
 
 
+# ── Basic auth (#127) ────────────────────────────────────────────────────────
+
+AUTH = ("example_user", "example_password")
+
+
+def _unauthorized(adapter, request, **kwargs):
+    """Stand-in for HTTPAdapter.send: a 401 built the way requests builds one."""
+    import requests as req
+    response = req.Response()
+    response.status_code = 401
+    response.reason = "Unauthorized"
+    response.url = request.url
+    response.request = request
+    response._content = b""
+    return response
+
+
+class TestBasicAuth(unittest.TestCase):
+
+    def setUp(self):
+        _reset_app_state()
+
+    def _call_all(self, client, mock_get, mock_patch):
+        mock_get.return_value = _ok_response([])
+        mock_patch.return_value = _ok_response({})
+        client._fetch_all_spools()
+        client.get_spool_by_id(1)
+        client.update_spool_extras(1, {"x": 1})
+        calls = mock_get.call_args_list + mock_patch.call_args_list
+        self.assertEqual(len(calls), 3)
+        return calls
+
+    @patch("requests.patch")
+    @patch("requests.get")
+    def test_every_request_carries_the_login(self, mock_get, mock_patch):
+        client = SpoolmanClient(BASE_URL, auth=AUTH)
+        for call in self._call_all(client, mock_get, mock_patch):
+            self.assertEqual(call.kwargs["auth"], AUTH)
+            self.assertTrue(call.args[0].startswith(BASE_URL + "/api/v1/spool"))
+
+    @patch("requests.patch")
+    @patch("requests.get")
+    def test_without_a_login_auth_is_none(self, mock_get, mock_patch):
+        client = SpoolmanClient(BASE_URL)
+        self.assertIsNone(client.auth)
+        for call in self._call_all(client, mock_get, mock_patch):
+            self.assertIn("auth", call.kwargs)
+            self.assertIsNone(call.kwargs["auth"])
+
+    def test_authorization_header_carries_the_decoded_login(self):
+        import base64
+        from config import split_url_credentials
+        sent = []
+
+        def capture(adapter, request, **kwargs):
+            sent.append(request)
+            return _unauthorized(adapter, request, **kwargs)
+
+        url, auth = split_url_credentials("https://example_user:p%40ss%3Aw%25rd@spoolman.example")
+        client = SpoolmanClient(url, auth=auth)
+        with patch("requests.adapters.HTTPAdapter.send", capture):
+            client.get_spool_by_id(1)
+
+        expected = "Basic " + base64.b64encode(b"example_user:p@ss:w%rd").decode()
+        self.assertEqual(sent[0].headers["Authorization"], expected)
+        self.assertEqual(sent[0].url, "https://spoolman.example/api/v1/spool/1")
+
+
+class TestLoginStaysOutOfLogs(unittest.TestCase):
+    """A requests error names the URL it was sent to (#127)."""
+
+    def setUp(self):
+        _reset_app_state()
+
+    def test_harness_detects_a_login_left_in_the_url(self):
+        # Control: the old form, login inside the URL, does reach the error text.
+        import requests as req
+        with patch("requests.adapters.HTTPAdapter.send", _unauthorized):
+            response = req.get(
+                "https://example_user:example_password@spoolman.example/api/v1/spool/1", timeout=5)
+        with self.assertRaises(req.HTTPError) as raised:
+            response.raise_for_status()
+        self.assertIn("example_password", str(raised.exception))
+
+    def test_failed_requests_do_not_log_the_login(self):
+        client = SpoolmanClient("https://spoolman.example", auth=AUTH)
+        with patch("requests.adapters.HTTPAdapter.send", _unauthorized), \
+                self.assertLogs("spoolman.client", level="ERROR") as captured:
+            client._fetch_all_spools()
+            self.assertIsNone(client.get_spool_by_id(1))
+            self.assertFalse(client.update_spool_extras(1, {"x": 1}))
+
+        logged = "\n".join(captured.output)
+        self.assertEqual(len(captured.records), 3)
+        self.assertIn("401 Client Error", logged)
+        self.assertIn("https://spoolman.example/api/v1/spool", logged)
+        self.assertNotIn("example_password", logged)
+        self.assertNotIn("example_user", logged)
+
+
 if __name__ == "__main__":
     unittest.main()

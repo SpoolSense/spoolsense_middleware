@@ -289,6 +289,18 @@ class TestMoonrakerWebsocket(unittest.TestCase):
 
         self.assertEqual(received, [])
 
+    def test_start_does_not_log_the_url(self):
+        """The websocket URL can carry the Moonraker login (#127)."""
+        from moonraker_ws import MoonrakerWebsocket
+        ws = MoonrakerWebsocket("ws://example_user:example_password@moonraker.example/websocket")
+        with patch("moonraker_ws.WEBSOCKET_AVAILABLE", True), \
+                patch("moonraker_ws.threading.Thread") as mock_thread, \
+                self.assertLogs("moonraker_ws", level="INFO") as logs:
+            ws.start()
+        mock_thread.return_value.start.assert_called_once()
+        self.assertEqual([record.getMessage() for record in logs.records],
+                         ["MoonrakerWebsocket: started"])
+
 
 if __name__ == "__main__":
     unittest.main()

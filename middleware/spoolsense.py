@@ -36,7 +36,7 @@ import paho.mqtt.client as mqtt
 
 import app_state
 from config import (
-    CONFIG_PATH, load_config,
+    CONFIG_PATH, load_config, url_without_login,
     has_afc_scanners, has_happy_hare_scanners,
     has_toolhead_scanners, has_toolhead_stage_scanners,
 )
@@ -118,6 +118,22 @@ def on_shutdown(signum: int, frame: object) -> None:
 
 # ── Startup helpers ──────────────────────────────────────────────────────────
 
+def _spoolman_display() -> str:
+    """Spoolman URL for logs and --check-config: no login, '(basic auth)' when one is set."""
+    url = url_without_login(app_state.cfg.get("spoolman_url")) or ""
+    if url and app_state.cfg.get("_spoolman_auth"):
+        return f"{url} (basic auth)"
+    return url
+
+
+def _ws_url(moonraker_url: str) -> str:
+    """Moonraker's websocket endpoint for an http(s) base URL."""
+    ws_url = moonraker_url.replace("http://", "ws://").replace("https://", "wss://")
+    if not ws_url.endswith("/websocket"):
+        ws_url = ws_url.rstrip("/") + "/websocket"
+    return ws_url
+
+
 def _print_config_summary() -> None:
     """Prints a human-readable config dump for --check-config. No MQTT connection needed."""
     scanners = app_state.cfg.get("scanners", {})
@@ -130,8 +146,8 @@ def _print_config_summary() -> None:
         print(f"    {device_id}: {cfg['action']} → {target}")
     if app_state.cfg.get("toolheads"):
         print(f"  toolheads        : {', '.join(app_state.cfg['toolheads'])}")
-    print(f"  spoolman_url     : {app_state.cfg['spoolman_url'] or 'not set (tag-only mode)'}")
-    print(f"  moonraker_url    : {app_state.cfg['moonraker_url']}")
+    print(f"  spoolman_url     : {_spoolman_display() or 'not set (tag-only mode)'}")
+    print(f"  moonraker_url    : {url_without_login(app_state.cfg['moonraker_url'])}")
     print(f"  mqtt.broker      : {app_state.cfg['mqtt']['broker']}")
     print(f"  afc_sync         : {'Moonraker API polling' if has_afc_scanners(app_state.cfg) else 'n/a'}")
     print(f"  macro_assign     : {'ASSIGN_SPOOL macro polling' if has_toolhead_stage_scanners(app_state.cfg) else 'n/a'}")
@@ -148,8 +164,8 @@ def _log_startup() -> None:
     scanners = app_state.cfg.get("scanners", {})
 
     logger.info(f"Starting SpoolSense Middleware v{__version__}")
-    logger.info(f"Spoolman: {app_state.cfg['spoolman_url'] or 'disabled (tag-only mode)'}")
-    logger.info(f"Moonraker: {app_state.cfg['moonraker_url']}")
+    logger.info(f"Spoolman: {_spoolman_display() or 'disabled (tag-only mode)'}")
+    logger.info(f"Moonraker: {url_without_login(app_state.cfg['moonraker_url'])}")
     logger.info(f"Scanners: {len(scanners)} configured")
     for device_id, cfg in scanners.items():
         target = cfg.get("lane") or cfg.get("toolhead") or "(shared)"
@@ -191,7 +207,9 @@ def _setup_spoolman() -> None:
     if not app_state.cfg["spoolman_url"]:
         return
     from spoolman.client import SpoolmanClient
-    app_state.spoolman_client = SpoolmanClient(app_state.cfg["spoolman_url"])
+    app_state.spoolman_client = SpoolmanClient(
+        app_state.cfg["spoolman_url"], auth=app_state.cfg.get("_spoolman_auth"),
+    )
 
 
 def _discover_afc_lanes() -> list[str]:
@@ -224,14 +242,9 @@ def _setup_websocket(lane_names: list[str]) -> bool:
     if not moonraker_url:
         return False
 
-    # Convert http:// to ws:// for the websocket endpoint
-    ws_url = moonraker_url.replace("http://", "ws://").replace("https://", "wss://")
-    if not ws_url.endswith("/websocket"):
-        ws_url = ws_url.rstrip("/") + "/websocket"
-
-    app_state.moonraker_ws = MoonrakerWebsocket(ws_url)
+    app_state.moonraker_ws = MoonrakerWebsocket(_ws_url(moonraker_url))
     app_state.moonraker_ws.set_lane_names(lane_names)                           # needed for AFC_stepper subscriptions
-    logger.info(f"Moonraker websocket: {ws_url}")
+    logger.info(f"Moonraker websocket: {_ws_url(url_without_login(moonraker_url))}")
     return True
 
 
