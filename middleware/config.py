@@ -281,9 +281,9 @@ def url_without_login(url: Any) -> Any:
 def _with_url_login(clean_url: str, auth: tuple[str, str]) -> str:
     """Put a login back into a clean http(s) URL, percent-encoded."""
     user, password = auth
-    userinfo = quote(user, safe="")
-    if password:
-        userinfo += ":" + quote(password, safe="")
+    # The colon stays even with an empty password: requests reads user:@ as
+    # Basic auth with "", while user@ sends no Authorization header.
+    userinfo = quote(user, safe="") + ":" + quote(password, safe="")
     parts = urlsplit(clean_url)
     return urlunsplit((parts.scheme, f"{userinfo}@{parts.netloc}",
                        parts.path, parts.query, parts.fragment))

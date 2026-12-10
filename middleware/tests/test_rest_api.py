@@ -1038,6 +1038,18 @@ class TestSaveConfigUrlLogins(unittest.TestCase):
                          "https://example_user:example_password@spoolman.example:443/")
         self.assertEqual(saved["moonraker_url"], _MOONRAKER_WITH_LOGIN)
 
+    def test_stored_empty_password_keeps_the_colon(self) -> None:
+        # user:@ must survive a login-free save on the same host: dropping
+        # the colon turns it into user@ and silently disables Basic auth.
+        resp, saved, _ = self._save(
+            {"moonraker_url": "http://example_user:@moonraker.example:7125"},
+            moonraker_url="http://moonraker.example:7125",
+        )
+        self.assertTrue(resp.json()["success"])
+        assert saved is not None
+        self.assertEqual(saved["moonraker_url"],
+                         "http://example_user:@moonraker.example:7125")
+
     def test_new_host_without_a_login_drops_the_stored_one(self) -> None:
         for spoolman_url in ("https://other.example", "http://spoolman.example",
                              "https://spoolman.example:8443", ""):

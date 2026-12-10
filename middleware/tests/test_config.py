@@ -698,10 +698,8 @@ class TestMergeUrlLogin(unittest.TestCase):
         user = "us:er@x"
         for password in ("p@ss", "pa:ss", "p%40ss", "50%off", "sl/ash?q#f", "sp ace", "ünï", ""):
             with self.subTest(password=password):
-                stored = "https://" + quote(user, safe="")
-                if password:
-                    stored += ":" + quote(password, safe="")
-                stored += "@spoolman.example"
+                stored = ("https://" + quote(user, safe="") + ":"
+                          + quote(password, safe="") + "@spoolman.example")
                 kept = merge_url_login(_CLEAN, stored)
                 self.assertEqual(kept, stored)
                 self.assertEqual(split_url_credentials(kept), (_CLEAN, (user, password)))
@@ -717,9 +715,11 @@ class TestMergeUrlLogin(unittest.TestCase):
         stored = "https://example_user:example_password@[2001:db8::1]:7912"
         self.assertEqual(merge_url_login("https://[2001:db8::1]:7912", stored), stored)
 
-    def test_empty_password_is_written_without_the_colon(self):
+    def test_empty_password_is_written_with_the_colon(self):
+        # user:@ keeps Basic auth with an empty password; user@ would send
+        # no Authorization header at all.
         self.assertEqual(merge_url_login("https://example_user:@spoolman.example", None),
-                         "https://example_user@spoolman.example")
+                         "https://example_user:@spoolman.example")
 
     def test_empty_userinfo_keeps_the_stored_login(self):
         # https://@host splits to no login, so the same-origin keep rule applies
